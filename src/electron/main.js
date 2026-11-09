@@ -6263,11 +6263,56 @@ async function refreshStatsFromEdgeDock() {
   return { ok: true };
 }
 
+// WorkBuddy publishes credits in its local database, not as a quota any provider
+// polls, so it never reaches `stats.limits.providers` and the rail — which is
+// built from that list — had no cell for it even when the Home card did. Present
+// the ledger as a local balance account instead: same shape DeepSeek uses, no
+// meter, no percentage, and never written back into settings or the Hub payload.
+function withLocalCreditAccount(stats) {
+  const deviceList = Array.isArray(stats?.devices) ? stats.devices : [];
+  const localId = String(settings?.deviceId || '');
+  const device = deviceList.find((entry) => String(entry?.deviceId || '') === localId) || deviceList[0];
+  const credits = device?.credits;
+  if (!credits || credits.available !== true) return stats;
+  const total = Number(credits?.totals?.credits) || 0;
+  if (!(total > 0)) return stats;
+  const providers = Array.isArray(stats?.limits?.providers) ? stats.limits.providers : [];
+  const isWorkbuddy = (provider) => String(provider?.provider || '').toLowerCase() === 'workbuddy';
+  // A provider that actually answered keeps its own card; the stub this fork
+  // otherwise carries is status 'notConfigured' and says nothing a cell can draw.
+  if (providers.some((provider) => isWorkbuddy(provider) && provider?.status === 'ok')) return stats;
+  const account = {
+    provider: 'workbuddy',
+    status: 'ok',
+    source: 'local',
+    accountLabel: '',
+    updatedAt: stats?.updatedAt || '',
+    windows: [{
+      kind: 'billing',
+      metric: 'credits',
+      label: 'Credits',
+      currency: 'CREDITS',
+      remaining: total,
+      resetsAt: null,
+      showMeter: false
+    }]
+  };
+  return {
+    ...stats,
+    limits: { ...(stats.limits || {}), providers: [...providers.filter((provider) => !isWorkbuddy(provider)), account] }
+  };
+}
+
 function edgeDockCellsFor(visibleStats, items = settings?.edgeDockItems, options = {}) {
   refreshEdgeDockDerivedPeriods(visibleStats);
   refreshEdgeDockForecast();
   syncCodexPresentationActiveAccount();
-  return buildEdgeDockCells(visibleStats, {
+  // Guarded so the sliced test harnesses that evaluate this function alone can
+  // still run it: the credit account is an addition, not a precondition.
+  const dockStats = typeof withLocalCreditAccount === 'function'
+    ? withLocalCreditAccount(visibleStats)
+    : visibleStats;
+  return buildEdgeDockCells(dockStats, {
     includeUnavailableAccounts: options.includeUnavailableAccounts === true,
     availablePluginRefs: (pluginRuntime?.manager.surfaceCatalog('edgeDock') || []).map(view => view.ref),
     derivedPeriods: edgeDockDerivedPeriods,
