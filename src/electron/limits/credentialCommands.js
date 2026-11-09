@@ -134,7 +134,9 @@ function createCredentialCommands({ getSettings, applySettingsPatch, commitCrede
       if (field.secret && !Object.hasOwn(candidate, field.key)) options[field.key] = '';
     }
     const renewed = {};
-    const deps = { ...probeDeps(renewed), env: {} };
+    // A probe only has to prove the credential works; reading a provider's usage
+    // ledger would add a request (and a failure mode) the verdict does not need.
+    const deps = { ...probeDeps(renewed), env: {}, sessionUsage: false };
     let discoveredChoices;
     const selectionRequired = (choices) => {
       if (discover && renewed[discover.credential]) {

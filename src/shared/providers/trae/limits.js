@@ -180,6 +180,67 @@ function creditGrantRows(packs) {
   return rows.length > 0 ? rows : undefined;
 }
 
+// The per-session ledger is the only Trae surface that dates its own usage, so
+// it answers what the cumulative counter cannot: how much was spent today, and
+// on which model. Sampled balances could only ever measure the window the app
+// happened to be running in.
+function localDayKey(ms) {
+  const date = new Date(ms);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+async function fetchTraeSessionUsage(post, token, { now, days, maxPages }) {
+  const endMs = now;
+  const from = new Date(now);
+  from.setHours(0, 0, 0, 0);
+  from.setDate(from.getDate() - (days - 1));
+  const start = Math.floor(from.getTime() / 1000);
+  const end = Math.floor(endMs / 1000);
+  const rows = [];
+  for (let page = 1; page <= maxPages; page += 1) {
+    const body = await post('/trae/api/v1/pay/query_user_usage_group_by_session', {
+      start_time: start, end_time: end, page_size: 20, page_num: page, usage_type: [7]
+    }, { Authorization: `Cloud-IDE-JWT ${token}` });
+    const batch = Array.isArray(body?.user_usage_group_by_sessions) ? body.user_usage_group_by_sessions : [];
+    rows.push(...batch);
+    const total = Number(body?.total);
+    if (batch.length === 0) break;
+    if (Number.isFinite(total) && rows.length >= total) break;
+    if (batch.length < 20) break;
+  }
+  return rows;
+}
+
+function summarizeTraeUsage(rows, now) {
+  const today = localDayKey(now);
+  const byDay = new Map();
+  let todayCredits = 0;
+  let todayTokens = 0;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const seconds = Number(row?.usage_time);
+    if (!Number.isFinite(seconds) || seconds <= 0) continue;
+    const key = localDayKey(seconds * 1000);
+    const credits = Number(row?.credits_float) || 0;
+    const extra = row?.extra_info || {};
+    const tokens = (Number(extra.input_token) || 0) + (Number(extra.output_token) || 0)
+      + (Number(extra.cache_read_token) || 0) + (Number(extra.cache_write_token) || 0);
+    const day = byDay.get(key) || { credits: 0, tokens: 0 };
+    day.credits += credits;
+    day.tokens += tokens;
+    byDay.set(key, day);
+    if (key === today) {
+      todayCredits += credits;
+      todayTokens += tokens;
+    }
+  }
+  return {
+    todayCredits,
+    todayTokens,
+    days: [...byDay.entries()].sort(([a], [b]) => (a < b ? 1 : a > b ? -1 : 0))
+      .map(([day, value]) => ({ day, credits: Math.round(value.credits * 100) / 100, tokens: value.tokens }))
+  };
+}
+
 async function fetchTraeWebCredits(cookie, deps) {
   const headers = {
     Accept: 'application/json',
@@ -217,13 +278,33 @@ async function fetchTraeWebCredits(cookie, deps) {
   }
   const usedPercent = limit > 0 ? Math.min(100, used / limit * 100) : null;
   const grants = creditGrantRows(payload?.user_entitlement_pack_list);
-  return {
+  // Exact, dated usage from the session ledger. A failure here must not cost the
+  // card its balance, so it degrades to the sampled estimate downstream. Attached
+  // non-enumerably: it is a local input to the caller, not part of the window that
+  // gets normalised, serialised or sent to the Hub.
+  // `sessionUsage: false` opts out for callers that only need the balance (and for
+  // fixtures that assert the exact request sequence).
+  let usage;
+  if (deps.sessionUsage !== false) {
+    try {
+      const usageNow = (deps.now || Date.now)();
+      usage = summarizeTraeUsage(
+        await fetchTraeSessionUsage(post, token, { now: usageNow, days: 8, maxPages: 40 }),
+        usageNow
+      );
+    } catch (_) {
+      usage = null;
+    }
+  }
+  const window = {
     kind: 'billing', label: 'Credits', metric: 'credits', currency: 'CREDITS',
     used, limit, remaining: Math.max(0, limit - used), usedPercent,
     remainingPercent: usedPercent === null ? null : 100 - usedPercent,
     resetsAt: null, showMeter: limit > 0,
     ...(grants ? { detailEntries: grants } : {})
   };
+  if (usage) Object.defineProperty(window, 'usage', { value: usage, enumerable: false });
+  return window;
 }
 
 async function fetchTraeLimits(options = {}, deps = {}) {
@@ -245,8 +326,10 @@ async function fetchTraeLimits(options = {}, deps = {}) {
   const deviceId = traeDeviceId(env, options);
   try {
     let window;
+    let usage;
     if (cookie) {
       window = await fetchTraeWebCredits(cookie, deps);
+      usage = window.usage || null;
     } else {
       const { response, body } = await fetchJsonWithDeadline(traeEntUsageUrl(), {
         method: 'POST',
@@ -293,7 +376,22 @@ async function fetchTraeLimits(options = {}, deps = {}) {
     // The card can only show one number; the ⓘ carries the rest: this week's
     // daily spend (poll-derived, see spendHistory) above the grant breakdown
     // that explains where the balance came from.
-    if (deps.spendHistoryPath) {
+    if (usage && usage.days.length > 0) {
+      const rows = [{ full: 'Daily spend', caption: true }];
+      for (const entry of usage.days.slice(0, 7)) {
+        rows.push([entry.day.slice(5), `\u2212${entry.credits.toLocaleString('en-US', { maximumFractionDigits: 2 })}`]);
+      }
+      const grants = Array.isArray(window?.detailEntries) ? window.detailEntries : [];
+      if (grants.length > 0) {
+        rows.push({ full: 'Grants', caption: true, separated: true });
+        rows.push(...grants);
+      }
+      if (Number(window.used) > 0) {
+        rows.push({ full: 'Total spent', caption: true, separated: true });
+        rows.push(['Credits', Number(window.used).toLocaleString('en-US', { maximumFractionDigits: 2 })]);
+      }
+      window = { ...window, detailEntries: rows };
+    } else if (deps.spendHistoryPath) {
       const days = spendHistory.dailyRows(spendHistory.readHistory({
         spendHistoryPath: deps.spendHistoryPath,
         env: deps.env,
@@ -329,13 +427,15 @@ async function fetchTraeLimits(options = {}, deps = {}) {
         // The counter itself is the only lifetime figure Trae gives; today's and
         // the rolling windows come from the poll history above.
         allTimeSpend: window.used,
-        ...(spend
-          ? {
-            todaySpend: spend.todaySpend,
-            weekSpend: spend.weekSpend,
-            monthSpend: spend.monthSpend
-          }
-          : {})
+        ...(usage
+          ? { todaySpend: Math.round(usage.todayCredits * 100) / 100, todaySpendExact: true, todayTokens: usage.todayTokens }
+          : spend
+            ? {
+              todaySpend: spend.todaySpend,
+              weekSpend: spend.weekSpend,
+              monthSpend: spend.monthSpend
+            }
+            : {})
       },
       region: 'cn'
     });

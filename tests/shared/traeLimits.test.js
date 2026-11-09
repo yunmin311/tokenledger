@@ -200,7 +200,7 @@ test('Trae Cookie resolves independently from legacy JWT and rejects header inje
 test('Trae CN web session exchanges JWT then reads authoritative credit summary instead of the 401 IDE route', async () => {
   const calls = [];
   const provider = await fetchTraeLimits({ traeCookie: 'sessionid=web-account', traeAccessToken: 'legacy', traeDeviceId: 'telemetry' }, {
-    env: {},
+    env: {}, sessionUsage: false,
     fetch: async (url, init) => {
       calls.push({ url, init });
       if (url.endsWith('/GetUserToken')) return response({ Result: { Token: 'web-jwt' } });
@@ -342,9 +342,35 @@ test('Trae web handles zero and overdrawn credits without inventing a reset', as
   }
 });
 
+test('Trae web dates its own usage, so today counts spend a sampled balance cannot see', async () => {
+  const now = new Date(2026, 10, 9, 12, 0, 0).getTime();
+  const secs = (day, hour) => Math.floor(new Date(2026, 10, day, hour, 0, 0).getTime() / 1000);
+  const provider = await fetchTraeLimits({ traeCookie: 'sessionid=web' }, {
+    env: {},
+    now: () => now,
+    fetch: async (url) => {
+      if (url.endsWith('/GetUserToken')) return response({ Result: { Token: 'jwt' } });
+      if (url.endsWith('/query_user_usage_group_by_session')) return response({
+        total: 2,
+        user_usage_group_by_sessions: [
+          { usage_time: secs(9, 9), credits_float: 30.5, extra_info: { input_token: 1000, output_token: 500 } },
+          { usage_time: secs(8, 20), credits_float: 12, extra_info: { input_token: 100, output_token: 0 } }
+        ]
+      });
+      return response({ is_credits_billing: true, usage_summary: { total_amount: 100, consumed_amount: 10 } });
+    }
+  });
+  // The morning's spend is in the ledger whether or not the app was running then.
+  assert.equal(provider.balance.todaySpend, 30.5);
+  const entries = provider.windows[0].detailEntries;
+  assert.deepEqual(entries[0], { full: 'Daily spend', caption: true });
+  assert.deepEqual(entries[1], ['11-09', '\u221230.5']);
+  assert.deepEqual(entries[2], ['11-08', '\u221212']);
+});
+
 test('Trae web refresh and account swaps always exchange the current Cookie and never share JWTs', async () => {
   const seen = [];
-  const deps = { env: {}, fetch: async (url, init) => {
+  const deps = { env: {}, sessionUsage: false, fetch: async (url, init) => {
     seen.push({ url, cookie: init.headers.Cookie, auth: init.headers.Authorization });
     return url.endsWith('/GetUserToken')
       ? response({ Result: { Token: `jwt-${init.headers.Cookie}` } })
