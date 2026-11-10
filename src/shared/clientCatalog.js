@@ -115,7 +115,11 @@
   // Keep it minimal anyway. This is a label lookup, so an id belongs here only
   // when a row that can actually appear would otherwise render as the bare id —
   // not as a cheap way to register a client.
-  const NON_CATALOG_CLIENT_LABELS = Object.freeze({ gemini: 'Gemini' });
+  // Ids tokscale parses that this catalog deliberately does not list (adding one
+  // there means a fixture, a default-CSV entry and a README order — see the
+  // token-contract gate). Trae CN reaches us only through `tokscale trae sync`,
+  // so it is labelled here rather than promoted to a catalog client.
+  const NON_CATALOG_CLIENT_LABELS = Object.freeze({ gemini: 'Gemini', trae: 'Trae CN' });
 
   const CLIENT_IDS = Object.freeze(CLIENT_CATALOG.map((client) => client.id));
   const DEFAULT_CLIENT_IDS = Object.freeze(
