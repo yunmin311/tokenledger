@@ -44,6 +44,7 @@ const {
 } = require('./subprocessTermination');
 const { lowerSubprocessPriority } = require('./subprocessPriority');
 const { antigravityDataRoots, createAntigravitySelfSync } = require('./providers/antigravity/selfSync');
+const { createTraeSelfSync } = require('./providers/trae/selfSync');
 const { antigravityConversationSummaryCandidates } = require('./providers/antigravity/sessionMetadata');
 const { withCursorLifecycle } = require('./providers/cursor/lifecycle');
 const { createCursorSelfSync } = require('./providers/cursor/selfSync');
@@ -784,6 +785,7 @@ const selfSyncThrottle = createSelfSyncThrottle();
 
 const { maybeSyncCursor } = createCursorSelfSync({ selfSyncThrottle });
 const { maybeSyncAntigravity } = createAntigravitySelfSync({ selfSyncThrottle, tokscaleCommand });
+const { maybeSyncTrae } = createTraeSelfSync({ selfSyncThrottle, tokscaleCommand });
 
 const HISTORY_CAP_DAYS = 370;
 const HISTORY_TIMEOUT_MS = 60000;
@@ -1010,6 +1012,14 @@ async function collectUsageOnce(options) {
       terminationOptions: options.subprocessTerminationOptions,
       onTerminationUnconfirmed: () => reportTerminationUnconfirmed('antigravity-sync'),
       onFailure: options.onSelfSyncFailed
+    });
+    // Trae's token usage only exists after a sync, so refresh its cache before the
+    // scan reads it. Same ration as the other self-syncs: one shared claim.
+    await maybeSyncTrae(syncClients, options.logger, {
+      minIntervalMs: selfSyncThrottle.minIntervalForTick(options, 'trae'),
+      run: options.runTraeSync,
+      signal: options.signal,
+      timeoutMs: options.selfSyncTimeoutMs
     });
     throwIfAborted(options.signal);
     throwIfAborted(options.signal);
