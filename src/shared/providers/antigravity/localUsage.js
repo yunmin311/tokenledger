@@ -22,91 +22,81 @@ function windowsCandidate(home) {
   return path.join(home, RELATIVE);
 }
 
-// `wsl.exe` drives the read instead of the \\wsl.localhost share: a stopped
-// distro makes that share block for tens of seconds, and the scan cannot wait.
-// The distro list and its state are asked for once and cached — a stopped distro
-// is skipped rather than probed, which is also what keeps the row from vanishing
-// on every idle shutdown.
+// `\\wsl.localhost\<distro>\home\<user>\.gemini\...` — the file lives on the Linux
+// side, so the Windows path never has it. Enumerating distros keeps this working
+// when the user has more than one installed.
+// Listing the \\wsl.localhost root is not something Node can do reliably — the
+// namespace answers for a distro path but returns ENOENT for the root — so the
+// distro names come from `wsl.exe -l -q`, cached for the life of the process.
 let cachedDistros = null;
-
-function cleanWslOutput(output) {
-  // wsl.exe emits UTF-16 on some Windows builds: strip the interleaved NULs.
-  return String(output || '').replace(/\u0000/g, '');
-}
 
 function wslDistros() {
   if (cachedDistros) return cachedDistros;
-  let listed = [];
+  const listed = [];
   try {
-    const output = cleanWslOutput(require('node:child_process').execFileSync('wsl.exe', ['-l', '-v'], {
-      timeout: 1200,
+    const output = require('node:child_process').execFileSync('wsl.exe', ['-l', '-q'], {
+      timeout: 4000,
       windowsHide: true,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore']
-    }));
-    for (const line of output.split('\n')) {
-      // "* Ubuntu-24.04   Running   2" — name is first token, state second.
-      const match = line.replace(/^\s*\*?\s*/, '').match(/^(\S+)\s+(\S+)/);
-      if (match && /^(Running|Stopped|Installing|Converting)$/i.test(match[2])) {
-        listed.push({ name: match[1], running: /^running$/i.test(match[2]) });
-      }
+    });
+    for (const line of String(output || '').split('\n')) {
+      // wsl.exe emits UTF-16 on some builds; strip the interleaved NULs.
+      const name = line.replace(/\u0000/g, '').trim();
+      if (name) listed.push(name);
     }
   } catch (_) {
-    listed = [];
+    return [];
   }
   cachedDistros = listed;
   return listed;
 }
 
-function readFromWsl(distro) {
-  try {
-    const output = require('node:child_process').execFileSync('wsl.exe', [
-      '-d', distro, '--', 'sh', '-c',
-      `for h in /home/* /root; do [ -f "$h/${RELATIVE.replace(/\\/g, '/')}" ] && cat "$h/${RELATIVE.replace(/\\/g, '/')}" && break; done`
-    ], {
-      timeout: 1800,
-      windowsHide: true,
-      encoding: 'utf8',
-      maxBuffer: MAX_BYTES,
-      stdio: ['ignore', 'pipe', 'ignore']
-    });
-    return cleanWslOutput(output);
-  } catch (_) {
-    return '';
+function wslCandidates() {
+  const distros = wslDistros();
+  if (distros.length === 0) return [];
+  const root = '\\\\wsl.localhost';
+  const candidates = [];
+  for (const distro of distros) {
+    const homes = path.posix.join(root, distro, 'home');
+    let users;
+    try {
+      users = fs.readdirSync(homes, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name);
+    } catch (_) {
+      continue;
+    }
+    for (const user of users) {
+      candidates.push(path.join(homes, user, RELATIVE));
+    }
+    candidates.push(path.join(root, distro, 'root', RELATIVE));
   }
+  return candidates;
 }
 
-// Last known rows, so a WSL shutdown or a transient failure does not silently
-// delete a client the user watched a minute ago. Refreshed on every good read.
-let cachedRows = null;
-let cachedAt = 0;
-const STALE_MS = 6 * 60 * 60 * 1000;
-// How long to leave WSL alone after one look, successful or not.
-const WSL_RETRY_MS = 2 * 60 * 1000;
-let wslAttemptAt = 0;
+function usageCandidates(home = os.homedir()) {
+  return [windowsCandidate(home), ...wslCandidates()];
+}
 
-function readUsageLines(home = os.homedir()) {
-  const local = windowsCandidate(home);
-  try {
-    const stat = fs.statSync(local);
-    if (stat.isFile() && stat.size > 0 && stat.size <= MAX_BYTES) {
-      const text = fs.readFileSync(local, 'utf8');
-      if (text.trim()) return text;
+function readUsageLines(home) {
+  for (const candidate of usageCandidates(home)) {
+    let stat;
+    try {
+      stat = fs.statSync(candidate);
+    } catch (_) {
+      continue;
     }
-  } catch (_) {
-    // No Windows-side copy; the distro is the only source.
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_BYTES) continue;
+    let text;
+    try {
+      text = fs.readFileSync(candidate, 'utf8');
+    } catch (_) {
+      continue;
+    }
+    return { path: candidate, text };
   }
-  // `wsl.exe` costs a second or more even when the distro is stopped, and the scan
-  // is on a timer: one attempt, then a cooldown, so a cold WSL can never stall a
-  // tick (or a test that drives one).
-  if (Date.now() - wslAttemptAt < WSL_RETRY_MS) return '';
-  wslAttemptAt = Date.now();
-  for (const distro of wslDistros()) {
-    if (!distro.running) continue;
-    const text = readFromWsl(distro.name);
-    if (text.trim()) return text;
-  }
-  return '';
+  return null;
 }
 
 function localDayStart(now) {
@@ -213,17 +203,11 @@ function entriesForWindow(rows, { from, to }) {
 function antigravityEntries({ flags, clients, now = Date.now(), home } = {}) {
   const enabled = new Set(String(clients || '').split(',').filter(Boolean));
   if (!enabled.has(CLIENT)) return [];
-  const text = readUsageLines(home);
-  const rows = text ? parseLines(text) : [];
-  if (rows.length > 0) {
-    cachedRows = rows;
-    cachedAt = now;
-  } else if (!cachedRows || now - cachedAt > STALE_MS) {
-    // Nothing read and nothing recent to fall back on: report absence rather than
-    // an old figure that may no longer mean anything.
-    return [];
-  }
-  return entriesForWindow(cachedRows, windowStart(flags, now));
+  const read = readUsageLines(home);
+  if (!read) return [];
+  const rows = parseLines(read.text);
+  if (rows.length === 0) return [];
+  return entriesForWindow(rows, windowStart(flags, now));
 }
 
 // tokscale's own answer for this client wins when it has one: it reconciles the
@@ -241,4 +225,4 @@ function mergeAntigravityEntries(result, options = {}) {
   return { ...result, entries: [...result.entries, ...extra] };
 }
 
-module.exports = { antigravityEntries, mergeAntigravityEntries, windowStart };
+module.exports = { antigravityEntries, mergeAntigravityEntries, usageCandidates, windowStart };
