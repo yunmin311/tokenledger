@@ -5,6 +5,7 @@
 
 const antigravityOAuth = require('./oauth');
 const antigravityProbe = require('./probe');
+const { probeAntigravityFromWsl } = require('./wslProbe');
 const {
   normalizeLimitProvider
 } = require('../../limits/core');
@@ -108,6 +109,18 @@ function antigravityAccountError(account, error, nowMs) {
 async function fetchAntigravityLimits(options = {}, deps = {}) {
   const nowMs = (deps.now || Date.now)();
   const probeFn = deps.antigravityProbe || antigravityProbe.probe;
+  // The IDE's language server lives inside WSL here, where this process scan
+  // cannot see it; fall back to reading it through the distro when that happens.
+  const probeWithWsl = async (probeDeps) => {
+    try {
+      return await probeFn(probeDeps);
+    } catch (error) {
+      const viaWsl = deps.antigravityWslProbe || probeAntigravityFromWsl;
+      const snapshot = await Promise.resolve(viaWsl(probeDeps)).catch(() => null);
+      if (snapshot) return snapshot;
+      throw error;
+    }
+  };
   const scope = options.limitRefreshScope?.provider === 'antigravity' ? options.limitRefreshScope : null;
   const accounts = antigravityOAuth.normalizeManagedAccounts(
     options.antigravityManagedAccounts || deps.antigravityManagedAccounts,
@@ -120,7 +133,7 @@ async function fetchAntigravityLimits(options = {}, deps = {}) {
 
   if (accounts.length === 0 && !scope) {
     try {
-      return mapAntigravitySnapshot(await probeFn(deps), { nowMs, source: 'rpc' });
+      return mapAntigravitySnapshot(await probeWithWsl(deps), { nowMs, source: 'rpc' });
     } catch (error) {
       return normalizeLimitProvider({
         provider: 'antigravity',
@@ -136,7 +149,7 @@ async function fetchAntigravityLimits(options = {}, deps = {}) {
 
   const localPromise = scope?.sourceDetail === 'oauth'
     ? Promise.resolve(null)
-    : probeFn(deps).then(
+    : probeWithWsl(deps).then(
         (snapshot) => mapAntigravitySnapshot(snapshot, { nowMs, source: 'rpc' }),
         () => null
       );
