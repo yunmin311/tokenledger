@@ -45,7 +45,6 @@ const {
 const { lowerSubprocessPriority } = require('./subprocessPriority');
 const { antigravityDataRoots, createAntigravitySelfSync } = require('./providers/antigravity/selfSync');
 const { createTraeSelfSync } = require('./providers/trae/selfSync');
-const { mergeAntigravityEntries } = require('./providers/antigravity/localUsage');
 const { antigravityConversationSummaryCandidates } = require('./providers/antigravity/sessionMetadata');
 const { withCursorLifecycle } = require('./providers/cursor/lifecycle');
 const { createCursorSelfSync } = require('./providers/cursor/selfSync');
@@ -600,14 +599,6 @@ function runTokscale({
       subprocessOptions
     );
   });
-  // Antigravity's transcript export rides along with whatever tokscale returned,
-  // scoped to the same flags, so callers cannot tell the two sources apart.
-  const withLocalAntigravity = (result) => mergeAntigravityEntries(result, {
-    flags,
-    clients: clientFilter,
-    home: homeDir,
-    now: Date.now()
-  });
   return runCursorAwareTokscale(clientFilter, () => (
     scan(clientFilter).catch((error) => (
       retryWithKnownCapabilities(error, requested, command, { entries: [] }, (filtered) => (
@@ -617,7 +608,7 @@ function runTokscale({
         onTerminationUnconfirmed
       })
     ))
-  ), signal).then(withLocalAntigravity);
+  ), signal);
 }
 
 function runTokscaleGraph({ clients, commandTimeoutMs, signal, terminationOptions, onTerminationUnconfirmed, customScanPaths, homeDir }) {
