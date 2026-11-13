@@ -29,25 +29,15 @@ function clean(output) {
   return String(output || '').replace(/\u0000/g, '');
 }
 
-// Only the distros whose state is Running. Asking a stopped one anything starts
-// it, and doing that from a 90-second timer is what wedged the VM.
-let stateCache = { at: 0, running: [] };
-const STATE_TTL_MS = 30 * 1000;
-
-function runningDistros() {
-  if (Date.now() - stateCache.at < STATE_TTL_MS) return stateCache.running;
-  const running = [];
+let cachedDistros = null;
+function distros() {
+  if (cachedDistros) return cachedDistros;
   try {
-    const output = clean(wsl(['-l', '-v'], { timeoutMs: 2000 }));
-    for (const line of output.split('\n')) {
-      const match = line.replace(/^\s*\*?\s*/, '').match(/^(\S+)\s+(Running|Stopped|Installing|Converting)\s/i);
-      if (match && /^running$/i.test(match[2])) running.push(match[1]);
-    }
+    cachedDistros = clean(wsl(['-l', '-q'])).split('\n').map((line) => line.trim()).filter(Boolean);
   } catch (_) {
-    // No answer: treat as nothing running rather than retry.
+    cachedDistros = [];
   }
-  stateCache = { at: Date.now(), running };
-  return running;
+  return cachedDistros;
 }
 
 function languageServerProcess(distro) {
@@ -111,28 +101,12 @@ async function snapshotFromDistro(distro, options = {}) {
   return null;
 }
 
-// Booting a stopped distro is expensive and, when two probes race, it wedges the
-// VM (the distro stops answering and the IDE can no longer reach its own
-// language server). So: only talk to a distro that is already running, never
-// overlap a probe with itself, and back off for a minute after any attempt.
-const PROBE_COOLDOWN_MS = 60 * 1000;
-let probeInFlight = false;
-let probeAttemptAt = 0;
-
 async function probeAntigravityFromWsl(options = {}) {
-  if (probeInFlight) return null;
-  if (Date.now() - probeAttemptAt < PROBE_COOLDOWN_MS) return null;
-  probeInFlight = true;
-  probeAttemptAt = Date.now();
-  try {
-    for (const distro of runningDistros()) {
-      const snapshot = await snapshotFromDistro(distro, options);
-      if (snapshot) return snapshot;
-    }
-    return null;
-  } finally {
-    probeInFlight = false;
+  for (const distro of distros()) {
+    const snapshot = await snapshotFromDistro(distro, options);
+    if (snapshot) return snapshot;
   }
+  return null;
 }
 
 module.exports = { probeAntigravityFromWsl };

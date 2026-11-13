@@ -35,13 +35,11 @@ function cleanWslOutput(output) {
 }
 
 function wslDistros() {
-  // State is re-read every half minute: caching it for the process lifetime would
-  // keep reporting "Stopped" long after the distro came back.
-  if (cachedDistros && Date.now() - cachedDistros.at < 30 * 1000) return cachedDistros.list;
+  if (cachedDistros) return cachedDistros;
   let listed = [];
   try {
     const output = cleanWslOutput(require('node:child_process').execFileSync('wsl.exe', ['-l', '-v'], {
-      timeout: 2500,
+      timeout: 1200,
       windowsHide: true,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore']
@@ -56,20 +54,17 @@ function wslDistros() {
   } catch (_) {
     listed = [];
   }
-  cachedDistros = { at: Date.now(), list: listed };
+  cachedDistros = listed;
   return listed;
 }
 
 function readFromWsl(distro) {
   try {
-    // $HOME is expanded *inside* the distro — the default user's home is the one
-    // the IDE writes to. No globbing here: it is the shell's argv, not a host
-    // pattern, and a mistyped quote used to make this silently return nothing.
     const output = require('node:child_process').execFileSync('wsl.exe', [
       '-d', distro, '--', 'sh', '-c',
-      'cat "$HOME/.gemini/antigravity/usage.jsonl" 2>/dev/null'
+      `for h in /home/* /root; do [ -f "$h/${RELATIVE.replace(/\\/g, '/')}" ] && cat "$h/${RELATIVE.replace(/\\/g, '/')}" && break; done`
     ], {
-      timeout: 2500,
+      timeout: 1800,
       windowsHide: true,
       encoding: 'utf8',
       maxBuffer: MAX_BYTES,
