@@ -199,6 +199,11 @@ function antigravityEntries({ flags, clients, now = Date.now(), home, projectIde
 // entry without a session id leaves nothing attributable to fill.
 function mergeAntigravityEntries(result, options = {}) {
   if (!result || !Array.isArray(result.entries)) return result;
+  // A `--home` scan reads another machine's files (the WSL leg). The export
+  // always describes this Windows home, so adding it there would re-count what
+  // the host scan already attributed — and identical session keys are summed,
+  // not replaced, when the two bundles merge.
+  if (Array.isArray(options.flags) && options.flags.includes('--home')) return result;
   const nativeSessions = new Set();
   let nativeHasClient = false;
   for (const entry of result.entries) {

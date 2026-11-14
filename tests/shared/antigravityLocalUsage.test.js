@@ -153,6 +153,13 @@ test('a native entry without a session id leaves nothing to attribute', (t) => {
   assert.equal(mergeAntigravityEntries(native, { ...options, flags: ['--today'], home }), native);
 });
 
+test('a WSL home scan never re-adds the Windows export', (t) => {
+  const home = fixture(t, [record()]);
+  const scan = { entries: [{ client: 'codex', model: 'gpt', input: 1 }] };
+  const wslFlags = ['--today', '--home', '\\\\wsl.localhost\\Ubuntu-24.04\\home\\lqy'];
+  assert.equal(mergeAntigravityEntries(scan, { ...options, flags: wslFlags, home }), scan);
+});
+
 test('a supplement never mutates the scan result', (t) => {
   const home = fixture(t, [record()]);
   const scan = { entries: [{ client: 'codex', model: 'gpt', input: 1 }] };
