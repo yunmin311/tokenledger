@@ -39,6 +39,14 @@ The parse-local CLI source lives under `${GEMINI_CLI_HOME || ~/.gemini}/antigrav
 
 Normal scans include both database identities. A custom Antigravity root is passed only to `antigravity` and `antigravity-cli`: the CLI and extension use the same `*.db` parser, so passing one custom directory to both would count rows without response IDs twice. When a persisted custom root is inside the built-in extension directory — the pre-upgrade workaround for reading it — the `antigravity-cli` leg is dropped for that root so its files are not parsed a second time. A custom root that contains the extension directory keeps the leg because it may hold databases outside it; the shared subtree can still count rows without response IDs twice until Tokscale dedupes on canonical file paths.
 
+### Agent usage export (supplement)
+
+Antigravity keeps a per-call model transcript at `~/.gemini/antigravity/brain/<session>/.system_generated/logs/transcript.jsonl`. Not every session has a parseable database beside it, so a scan can miss sessions the agent itself recorded. The agent can be asked to flatten those calls into `~/.gemini/antigravity/usage.jsonl` (one model call per line: `ts`, `sessionId`, `project`, `projectName`, `model`, `input`, `output`, `cacheRead`, `cacheWrite`), and `src/shared/providers/antigravity/localUsage.js` reads that file after each scan.
+
+The merge is a fallback, not a second source: entries for sessions tokscale already reported are dropped before merging, because both describe the same calls and adding them would double count. Only when tokscale reports the client without any session id — nothing attributable — does the supplement stay out entirely. The reader is read-only and Windows-path-based; it never probes WSL, RPC, or a running process, because waking a stopped distro breaks the agent's own session stream.
+
+Rows carry the standard session fields (`sessionId`, `startedAt`, `lastUsedAt`, `messageCount`) so they reach the Sessions view, and a non-empty `project` is resolved through the shared `projectIdentity()` so they reach Projects with the same id other clients use. These model names are not priced, so their tokens are reported as unpriced rather than silently costed at zero. Daily history is built from tokscale's graph, so a session filled only from the export counts in the periods but not in the heatmap.
+
 ### Watch behavior
 
 The native roots are watched so that a change there triggers an Antigravity-targeted refresh. Reading them is not quite write-free: the extension keeps one SQLite database per conversation in WAL mode, and each read-only scan rewrites every conversation's `*.db-shm` wal-index. The collector therefore drops `-shm` events for Antigravity (`SELF_WATCHED_SQLITE_SIDECAR_CLIENTS`); otherwise every scan would schedule the next one, about every 2 s, with nothing new to collect. Real activity still arrives through the `*.db` and `*.db-wal` files.
@@ -157,6 +165,7 @@ Token/session tracking remains dependent on local source data. OAuth does not ma
 | Concern | Primary files |
 | --- | --- |
 | Usage source roots, health and watch mapping | `src/shared/clientSources.js`, `src/shared/clientSourceObservations.js`, `src/shared/collector.js`, `src/shared/clientTracking.js`, `src/shared/clientHealth.js`, `src/shared/usage.js` |
+| Agent usage export supplement | `src/shared/providers/antigravity/localUsage.js`, `src/shared/collector.js` |
 | Session metadata and conversation titles | `src/shared/providers/antigravity/sessionMetadata.js`, `src/shared/sessionMetadata.js` |
 | Self-sync and the tokscale sync lock | `src/shared/providers/antigravity/selfSync.js`, `src/shared/selfSyncThrottle.js` |
 | Local RPC and remote quota requests | `src/shared/providers/antigravity/probe.js`, `src/shared/providers/antigravity/oauth.js`, `src/shared/providers/antigravity/limits.js` |
