@@ -187,6 +187,7 @@ function createFixture(options = {}) {
     windowsBackdrop: options.windowsBackdrop,
     canRefreshLimits: options.canRefreshLimits,
     onRefreshLimits: options.onRefreshLimits,
+    onOpenClient: options.onOpenClient,
     onWebSurfaceChanged: options.onWebSurfaceChanged,
     prefersReducedMotion: options.prefersReducedMotion || (() => true),
     cardSpring: options.cardSpring,
@@ -2738,4 +2739,32 @@ test('Windows recreates a shaped bubble when both updating and clearing its regi
   assert.deepEqual(replacement.getBounds(), bounds, 'a motion cancelled during its first frame must not restart a timer');
   advance(720);
   assert.deepEqual(replacement.getBounds(), bounds, 'the rectangular fallback stays fixed after the old spring deadline');
+});
+
+test('the open-client action launches a provider cell and refuses everything else', async (t) => {
+  const opened = [];
+  const fixture = createFixture({
+    onOpenClient: async (provider) => { opened.push(provider); return { ok: true }; }
+  });
+  t.after(() => fixture.controller.stop());
+  const rail = fixture.windowFor('rail');
+  const openClient = fixture.ipcMain.handlers.get('edgeDock:openClient');
+  assert.equal(typeof openClient, 'function');
+  const fromRail = (payload) => openClient({ sender: rail.webContents }, payload);
+
+  assert.deepEqual(await fromRail({ cellIndex: 1 }), { ok: true, error: '' });
+  assert.deepEqual(opened, ['codex']);
+  // Only provider cells name an app; a stat or plugin cell keeps its card.
+  fixture.controller.setCells([
+    { id: 'today', kind: 'stat', metric: 'today' },
+    { id: 'claude', kind: 'provider' }
+  ]);
+  assert.deepEqual(await fromRail({ cellIndex: 0 }), { ok: false, error: 'not an app cell' });
+  assert.deepEqual(await fromRail({ cellIndex: 9 }), { ok: false, error: 'unknown cell' });
+  assert.deepEqual(await fromRail({ cellIndex: null }), { ok: false, error: 'unknown cell' });
+  assert.deepEqual(opened, ['codex'], 'a refused cell must not launch anything');
+  // The bubble surface never gets to launch; the bridge stays rail-scoped.
+  const peek = fixture.windowFor('peek');
+  const fromPeek = openClient({ sender: peek.webContents }, { cellIndex: 0 });
+  assert.equal((await fromPeek).ok, false);
 });

@@ -57,6 +57,10 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const RING_RADIUS = 18.5;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 const DRAG_THRESHOLD_PX = 4;
+// Two presses on the same cell inside this window are a launch request, not two
+// card opens. Slightly longer than a system double click so a slow second press
+// still counts, and short enough that deliberate re-clicks stay separate.
+const DOUBLE_PRESS_MS = 400;
 const BREAKDOWN_VISIBLE_ROWS = 6;
 // Keep the phase anchor in sync with edge-dock-running-spin in dock.css.
 const RUNNING_SPIN_MS = 1400;
@@ -1332,6 +1336,7 @@ bridge.onCardMotion?.(next => {
 
 let gesture = null;
 let nextGestureId = 0;
+let lastPress = { index: -1, at: 0 };
 
 function startDragFrames() {
   if (state.payload?.platform !== 'win32') return;
@@ -1389,7 +1394,22 @@ function bindRailGestures(rail) {
     gesture = null;
     rail.classList.remove('is-dragging');
     if (ended.dragging) bridge.dragEnd();
-    else if (event.type === 'pointerup') bridge.click(ended.cellIndex);
+    else if (event.type === 'pointerup') {
+      const index = ended.cellIndex;
+      const now = Date.now();
+      // A second press on the same cell is a launch request; the first one has
+      // already opened the card, so a provider without an app simply lands back
+      // on the card it opened instead of a dead click.
+      const repeat = Number.isInteger(index) && lastPress.index === index
+        && now - lastPress.at <= DOUBLE_PRESS_MS
+        && (state.payload?.cells || [])[index]?.kind === 'provider';
+      lastPress = repeat ? { index: -1, at: 0 } : { index, at: now };
+      if (repeat) {
+        // The result only distinguishes "no app for this provider" from a launch
+        // failure in main's log; the card the first press opened stays as it is.
+        try { bridge.openClient?.(index)?.catch(() => {}); } catch (_) {}
+      } else bridge.click(index);
+    }
   };
   rail.addEventListener('pointerup', finish);
   // Cancellation and capture loss do not prove physical release. Main continues

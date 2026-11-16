@@ -90,6 +90,8 @@ function createEdgeDockController(deps) {
     primaryButtonDown = () => null,
     onToggleRateMode,
     onSwitchCodexAccount,
+    // (providerId) => Promise<{ok, error}> — launches that provider's desktop app.
+    onOpenClient,
     canRefreshLimits = () => false,
     onRefreshLimits,
     onOpenResetForecastSource,
@@ -1376,8 +1378,31 @@ function createEdgeDockController(deps) {
         showBubble(index);
       }
     });
-    ipcMain.on('edgeDock:pointer', (event) => {
-      const surface = surfaceFor(event.sender);
+    // A double click on a provider cell launches that provider's own desktop
+    // app. The renderer names the cell rather than a path, so the bridge stays a
+    // list of named actions instead of gaining a general "run this" verb, and a
+    // provider without an app keeps the card it already opened.
+    ipcMain.handle('edgeDock:openClient', async (event, payload) => {
+      if (surfaceFor(event.sender) !== 'rail') return { ok: false, error: 'unsupported surface' };
+      // A press on the rail's padding carries no cell; Number(null) would be 0.
+      const raw = payload?.cellIndex;
+      if (raw === null || raw === undefined) return { ok: false, error: 'unknown cell' };
+      const index = Number(raw);
+      if (!Number.isInteger(index) || index < 0 || index >= cells.length) return { ok: false, error: 'unknown cell' };
+      const cell = cells[index];
+      const provider = cell?.kind === 'provider' ? String(cell.provider || cell.id || '') : '';
+      if (!provider) return { ok: false, error: 'not an app cell' };
+      // Launching must not leave the card floating over the app it just opened.
+      if (bubbleCell === index) hideBubble();
+      try {
+        const result = await onOpenClient?.(provider);
+        return { ok: result?.ok !== false, error: result?.error || '' };
+      } catch (error) {
+        logger(`[edge-dock] open client failed: ${error.message}`);
+        return { ok: false, error: error?.message || 'Open failed' };
+      }
+    });
+    ipcMain.on('edgeDock:pointer', (event) => {      const surface = surfaceFor(event.sender);
       if (surface === 'rail') { syncRailPointer(); return; }
       if (surface === 'bubble') { syncBubblePointer(); return; }
       if (surface !== 'peek' || peekMode !== 'handle' || drag) return;

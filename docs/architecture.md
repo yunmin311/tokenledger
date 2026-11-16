@@ -155,6 +155,10 @@ Share renderer curves at physical display scale and position against `GetWindowR
 
 Local Windows development requires `npm run build:windows-dock`. Packaging builds the helper with the OS .NET compiler/WinRT metadata and includes it outside ASAR, so Windows artifacts require a Windows build host. User-facing material settings are covered in [configuration](configuration.md#widget-gui).
 
+### Launching a provider from the rail
+
+A double press on a provider cell launches that provider's own desktop app. The renderer sends a cell index, never a path: `src/electron/clientLaunch.js` owns the candidate list, skips candidates whose environment variable or file is absent, and returns nothing for providers with no desktop build (Codex and DeepSeek here). Those cells keep the card the first press already opened instead of a dead click, and a launch closes the card so it cannot float over the app it started.
+
 ## Native tooltips
 
 Electron surfaces and the system tray do not show OS-native tooltips on any platform. Use accessible labels for controls and descriptions for supplemental metadata rather than HTML `title` attributes; SVG chart descriptions use `<desc>`. Keep app-rendered detail tooltips for quota and chart information. Reduced-motion overflow text remains manually scrollable instead of falling back to a native tooltip. This also avoids native tooltip windows remaining over other apps when a floating surface hides or changes input handling.

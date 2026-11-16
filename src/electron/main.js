@@ -28,6 +28,7 @@ const motionPreferenceApi = require('./motionPreference');
 const tokenNumberAnimationApi = require('./tokenNumberAnimation');
 const { clearBackgroundImage, getBackgroundImage, importBackgroundImage } = require('./backgroundImage');
 const { createClientSourceIpcHandlers } = require('./clientSourceIpc');
+const { resolveClientExecutable } = require('./clientLaunch');
 const { createClaudeWebFetch } = require('./providers/claude/webFetch');
 const { createMimoExchangeFetch } = require('./providers/mimo/exchangeFetch');
 const { runAntigravityOAuthLogin } = require('./providers/antigravity/oauthLogin');
@@ -2126,8 +2127,18 @@ async function switchCodexAccountFromEdgeDock(accountId) {
   return result;
 }
 
-async function refreshCodexManagedAccountLimits(id, reason = 'account-refresh') {
-  const accountId = String(id || '').trim();
+// Double-clicking a provider cell in the dock asks for that provider's own app.
+// Only providers with a desktop build resolve here; the rest report no target so
+// the caller can leave the card in place instead of failing silently.
+async function openClientFromEdgeDock(provider) {
+  const executable = resolveClientExecutable(provider);
+  if (!executable) return { ok: false, error: 'no-desktop-app' };
+  const error = await shell.openPath(executable);
+  if (error) console.log(`[edge-dock] could not open ${provider}: ${error}`);
+  return error ? { ok: false, error } : { ok: true };
+}
+
+async function refreshCodexManagedAccountLimits(id, reason = 'account-refresh') {  const accountId = String(id || '').trim();
   const accounts = normalizeCodexManagedAccounts(settings.codexManagedAccounts);
   const account = accounts.find((entry) => entry.id === accountId);
   if (!account) return { ok: false, error: 'Account not found' };
@@ -6469,6 +6480,7 @@ function ensureEdgeDockController() {
     // The dock card's Switch button runs the same swap the Limits view does,
     // then repaints from the refreshed records.
     onSwitchCodexAccount: (accountId) => switchCodexAccountFromEdgeDock(accountId),
+    onOpenClient: (provider) => openClientFromEdgeDock(provider),
     canRefreshLimits: () => canRefreshEdgeDockStats(),
     onRefreshLimits: () => refreshStatsFromEdgeDock(),
     onOpenResetForecastSource: () => {
