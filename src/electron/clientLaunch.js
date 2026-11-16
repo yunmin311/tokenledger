@@ -97,7 +97,11 @@ function bestExecutable(folderName, entries, aliases) {
 }
 
 function discoverClientExecutable(provider, options = {}) {
-  const aliases = CLIENT_LAUNCH_ALIASES[provider];
+  // A provider this table has never seen still gets a chance: its own id is the
+  // best available alias, and the folder+name rule keeps a four-letter id from
+  // matching half of Program Files.
+  const aliases = CLIENT_LAUNCH_ALIASES[provider]
+    || (normalizeName(provider).length >= 4 ? [normalizeName(provider)] : null);
   if (!aliases) return '';
   const env = options.env || process.env;
   const readdir = options.readdirSync || fs.readdirSync;

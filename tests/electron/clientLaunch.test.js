@@ -102,8 +102,17 @@ test('a miss is cached so a second press does not walk the program folders again
   assert.ok(seen.length > firstWalk, 'the cache expires so a later install is found');
 });
 
-test('providers with no alias never scan the filesystem', () => {
+test('an unknown provider is discovered from its own id', () => {
+  const readdirSync = fakeTree({
+    Programs: [dirEntry('Prime Agent'), dirEntry('Prism')],
+    'Prime Agent': [fileEntry('Prime Agent.exe')],
+    Prism: [fileEntry('Prism.exe')]
+  });
+  assert.ok(discoverClientExecutable('primeagent', { env, readdirSync, now: () => 6_000 }).endsWith('Prime Agent.exe'));
+});
+
+test('ids too short to be a safe alias never scan the filesystem', () => {
   const seen = [];
-  assert.equal(discoverClientExecutable('deepseek', { env, readdirSync: fakeTree({}, seen), now: () => 5_000 }), '');
+  assert.equal(discoverClientExecutable('pi', { env, readdirSync: fakeTree({}, seen), now: () => 5_000 }), '');
   assert.deepEqual(seen, []);
 });
