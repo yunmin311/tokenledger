@@ -5,10 +5,14 @@
 // Windows and DeepSeek has no client at all, so "open the agent" would be a dead
 // click for half the rail; those cells keep the card they already have.
 //
-// A candidate that does not exist is skipped rather than reported, which lets a
-// machine-specific install location ride along without affecting anywhere else.
+// The candidate list is the fast path and the one place a machine-specific
+// install location can be pinned. Everything else is discovered: install roots
+// are scanned for an executable whose name and folder both name the provider.
+// Both halves matter, because "Code.exe", "Trae CN.exe" and a helper binary in a
+// matching folder are otherwise indistinguishable from the app itself.
 
 const fs = require('node:fs');
+const path = require('node:path');
 
 const CLIENT_LAUNCH_CANDIDATES = Object.freeze({
   workbuddy: Object.freeze([
@@ -24,17 +28,104 @@ const CLIENT_LAUNCH_CANDIDATES = Object.freeze({
   ])
 });
 
+// Which executable belongs to which provider, as normalized fragments. The
+// folder has to match too, so a shared `node_modules` copy or an unrelated
+// `*-helper.exe` inside a matching folder is not mistaken for the app.
+const CLIENT_LAUNCH_ALIASES = Object.freeze({
+  workbuddy: Object.freeze(['workbuddy']),
+  trae: Object.freeze(['trae']),
+  antigravity: Object.freeze(['antigravity']),
+  cursor: Object.freeze(['cursor']),
+  claude: Object.freeze(['claude']),
+  gemini: Object.freeze(['gemini']),
+  zcode: Object.freeze(['zcode']),
+  qoder: Object.freeze(['qoder']),
+  qodercn: Object.freeze(['qoder']),
+  codex: Object.freeze(['codex']),
+  kilo: Object.freeze(['kilo']),
+  kilocode: Object.freeze(['kilo'])
+});
+
+const DISCOVERY_ROOTS = Object.freeze([
+  '%LOCALAPPDATA%\\Programs',
+  '%ProgramFiles%',
+  '%ProgramFiles(x86)%'
+]);
+
+// A miss is cached briefly: clicking a provider that has no desktop build must
+// not re-walk three program folders on every attempt.
+const NEGATIVE_CACHE_MS = 60 * 1000;
+const discoveryCache = new Map();
+// Binaries that live beside an app without being it. Without this, a folder
+// match plus a name match is not enough: `Trae CN Helper.exe` satisfies both.
+const NON_APP_EXECUTABLE = /(helper|unins\d*|uninstall|updater?|crashpad?|elevate|notification|service)/i;
+
 function expandPath(value, env) {
   return String(value || '').replace(/%([^%]+)%/g, (match, name) => (
     Object.prototype.hasOwnProperty.call(env, name) ? env[name] : match
   ));
 }
 
+function normalizeName(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/\.exe$/i, '')
+    .replace(/[\s._-]+/g, '');
+}
+
+function readDir(readdir, dir) {
+  try {
+    return readdir(dir, { withFileTypes: true }) || [];
+  } catch (_) {
+    return [];
+  }
+}
+
+// Among several matching executables the shortest name is the app: helpers,
+// updaters and crash handlers all add words on top of it.
+function bestExecutable(folderName, entries, aliases) {
+  const folder = normalizeName(folderName);
+  let best = null;
+  for (const entry of entries) {
+    if (!entry?.isFile?.() || !/\.exe$/i.test(entry.name)) continue;
+    const file = normalizeName(entry.name);
+    if (!file || NON_APP_EXECUTABLE.test(entry.name)) continue;
+    if (!aliases.some((alias) => folder.includes(alias) && file.includes(alias))) continue;
+    if (!best || file.length < best.file.length) best = { name: entry.name, file };
+  }
+  return best ? best.name : '';
+}
+
+function discoverClientExecutable(provider, options = {}) {
+  const aliases = CLIENT_LAUNCH_ALIASES[provider];
+  if (!aliases) return '';
+  const env = options.env || process.env;
+  const readdir = options.readdirSync || fs.readdirSync;
+  const now = typeof options.now === 'function' ? options.now() : Date.now();
+  const cached = discoveryCache.get(provider);
+  if (cached && cached.at + NEGATIVE_CACHE_MS > now) return cached.path;
+  for (const rootTemplate of DISCOVERY_ROOTS) {
+    const root = expandPath(rootTemplate, env);
+    if (!root || root.includes('%')) continue;
+    for (const appDir of readDir(readdir, root)) {
+      if (!appDir?.isDirectory?.()) continue;
+      const dir = path.join(root, appDir.name);
+      const executable = bestExecutable(appDir.name, readDir(readdir, dir), aliases);
+      if (!executable) continue;
+      const file = path.join(dir, executable);
+      discoveryCache.set(provider, { path: file, at: now });
+      return file;
+    }
+  }
+  discoveryCache.set(provider, { path: '', at: now });
+  return '';
+}
+
 function resolveClientExecutable(provider, options = {}) {
   const env = options.env || process.env;
   const existsSync = options.existsSync || fs.existsSync;
-  const candidates = CLIENT_LAUNCH_CANDIDATES[String(provider || '').trim().toLowerCase()] || [];
-  for (const candidate of candidates) {
+  const id = String(provider || '').trim().toLowerCase();
+  for (const candidate of CLIENT_LAUNCH_CANDIDATES[id] || []) {
     const file = expandPath(candidate, env);
     // An unexpanded variable means the environment does not name that root;
     // passing it to openPath would only fail later.
@@ -45,7 +136,14 @@ function resolveClientExecutable(provider, options = {}) {
       // A permission error on one candidate must not hide the next one.
     }
   }
-  return '';
+  if (options.discover === false) return '';
+  return discoverClientExecutable(id, options);
 }
 
-module.exports = { CLIENT_LAUNCH_CANDIDATES, resolveClientExecutable };
+module.exports = {
+  CLIENT_LAUNCH_ALIASES,
+  CLIENT_LAUNCH_CANDIDATES,
+  DISCOVERY_ROOTS,
+  discoverClientExecutable,
+  resolveClientExecutable
+};
