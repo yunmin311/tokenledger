@@ -1685,11 +1685,17 @@ function providerCard(cell, view = limitWindowsView) {
   // per-provider choices the page makes are the view's own policy now, so this
   // caller passes the provider and nothing else.
   const accounts = el('div', 'edge-dock-accounts');
+  // "Unavailable" describes the quota reading, not the card: a provider with no
+  // account attached still lists its sessions and today's usage. Printing that
+  // note above a working list reads as if the whole card had failed, so it is
+  // kept for the case where the card really has nothing else to show.
+  const hasActivity = Boolean(cell.usage)
+    || (cell.showSessions !== false && Array.isArray(cell.sessions) && cell.sessions.length > 0);
   if (records.length > 1) {
     accounts.append(view.renderLimitProviderGroup(cell.provider, label, records, color));
   } else if (records.length === 1) {
     accounts.append(view.renderLimitProviderSolo(cell.provider, label, records[0], color));
-  } else {
+  } else if (!hasActivity) {
     accounts.append(el('div', 'edge-dock-note', t('edgeDock.unavailable')));
   }
   card.append(accounts);
