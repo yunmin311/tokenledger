@@ -1,11 +1,13 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const test = require('node:test');
 const {
   CLIENT_LAUNCH_CANDIDATES,
   discoverClientExecutable,
-  resolveClientExecutable
+  resolveClientExecutable,
+  resolveClientPackage
 } = require('../../src/electron/clientLaunch');
 
 // The resolver returns the candidate string verbatim, so the expected value is
@@ -115,4 +117,15 @@ test('ids too short to be a safe alias never scan the filesystem', () => {
   const seen = [];
   assert.equal(discoverClientExecutable('pi', { env, readdirSync: fakeTree({}, seen), now: () => 5_000 }), '');
   assert.deepEqual(seen, []);
+});
+
+test('a packaged client resolves to its AppUserModelId when registered', () => {
+  const winEnv = { LOCALAPPDATA: path.win32.join('C:', 'Users', 'test', 'AppData', 'Local') };
+  const marker = path.win32.join(winEnv.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'OpenAI.Codex_2p2nqsd0c76g0');
+  assert.equal(
+    resolveClientPackage('codex', { env: winEnv, existsSync: (file) => file === marker }),
+    'OpenAI.Codex_2p2nqsd0c76g0!App'
+  );
+  assert.equal(resolveClientPackage('codex', { env: winEnv, existsSync: () => false }), '');
+  assert.equal(resolveClientPackage('workbuddy', { env: winEnv, existsSync: () => true }), '');
 });

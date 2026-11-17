@@ -28,7 +28,7 @@ const motionPreferenceApi = require('./motionPreference');
 const tokenNumberAnimationApi = require('./tokenNumberAnimation');
 const { clearBackgroundImage, getBackgroundImage, importBackgroundImage } = require('./backgroundImage');
 const { createClientSourceIpcHandlers } = require('./clientSourceIpc');
-const { resolveClientExecutable } = require('./clientLaunch');
+const { resolveClientExecutable, resolveClientPackage } = require('./clientLaunch');
 const { createClaudeWebFetch } = require('./providers/claude/webFetch');
 const { createMimoExchangeFetch } = require('./providers/mimo/exchangeFetch');
 const { runAntigravityOAuthLogin } = require('./providers/antigravity/oauthLogin');
@@ -2132,10 +2132,25 @@ async function switchCodexAccountFromEdgeDock(accountId) {
 // the caller can leave the card in place instead of failing silently.
 async function openClientFromEdgeDock(provider) {
   const executable = resolveClientExecutable(provider);
-  if (!executable) return { ok: false, error: 'no-desktop-app' };
-  const error = await shell.openPath(executable);
-  if (error) console.log(`[edge-dock] could not open ${provider}: ${error}`);
-  return error ? { ok: false, error } : { ok: true };
+  if (executable) {
+    const error = await shell.openPath(executable);
+    if (error) console.log(`[edge-dock] could not open ${provider}: ${error}`);
+    return error ? { ok: false, error } : { ok: true };
+  }
+  // A packaged client has no executable path to hand over: the shell resolves
+  // the AppUserModelId, and explorer owns the activation of a packaged app.
+  const appUserModelId = resolveClientPackage(provider);
+  if (appUserModelId) {
+    const { spawn } = require('node:child_process');
+    const child = spawn('explorer.exe', [`shell:AppsFolder\\${appUserModelId}`], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true
+    });
+    child.unref();
+    return { ok: true };
+  }
+  return { ok: false, error: 'no-desktop-app' };
 }
 
 async function refreshCodexManagedAccountLimits(id, reason = 'account-refresh') {  const accountId = String(id || '').trim();

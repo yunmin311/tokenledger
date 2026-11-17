@@ -52,6 +52,17 @@ const DISCOVERY_ROOTS = Object.freeze([
   '%ProgramFiles(x86)%'
 ]);
 
+// A packaged (MSIX) client has no .exe path to hand to openPath: the shell
+// launches it by AppUserModelId. The WindowsApps marker is what proves the
+// package is registered for this user, without querying the package manager on
+// every press; the family name is stable across versions.
+const CLIENT_LAUNCH_PACKAGES = Object.freeze({
+  codex: Object.freeze({
+    appUserModelId: 'OpenAI.Codex_2p2nqsd0c76g0!App',
+    marker: '%LOCALAPPDATA%\\Microsoft\\WindowsApps\\OpenAI.Codex_2p2nqsd0c76g0'
+  })
+});
+
 // A miss is cached briefly: clicking a provider that has no desktop build must
 // not re-walk three program folders on every attempt.
 const NEGATIVE_CACHE_MS = 60 * 1000;
@@ -144,10 +155,27 @@ function resolveClientExecutable(provider, options = {}) {
   return discoverClientExecutable(id, options);
 }
 
+// The AUMID of a packaged client, or '' when the package is not registered.
+function resolveClientPackage(provider, options = {}) {
+  const env = options.env || process.env;
+  const existsSync = options.existsSync || fs.existsSync;
+  const target = CLIENT_LAUNCH_PACKAGES[String(provider || '').trim().toLowerCase()];
+  if (!target) return '';
+  const marker = expandPath(target.marker, env);
+  if (!marker || marker.includes('%')) return '';
+  try {
+    return existsSync(marker) ? target.appUserModelId : '';
+  } catch (_) {
+    return '';
+  }
+}
+
 module.exports = {
   CLIENT_LAUNCH_ALIASES,
   CLIENT_LAUNCH_CANDIDATES,
+  CLIENT_LAUNCH_PACKAGES,
   DISCOVERY_ROOTS,
   discoverClientExecutable,
-  resolveClientExecutable
+  resolveClientExecutable,
+  resolveClientPackage
 };
