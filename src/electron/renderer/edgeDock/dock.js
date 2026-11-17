@@ -814,10 +814,20 @@ function providerCellNode(cell) {
   const shown = presentation.displayPercent(cell.remainingPercent, appearance().showLimitUsed === true);
   const value = el('span', 'edge-dock-value');
   const hasCreditsAmount = Boolean(cell.credits) && cell.credits.amount !== null && cell.credits.amount !== undefined;
+  // A provider with no quota reading — no account attached, or a probe that has
+  // not answered yet — still has today's token activity. Showing that instead of
+  // a dash keeps the rail a live reading rather than a row of placeholders, and
+  // the cell's status stays whatever the quota side reported so the missing
+  // percentage is not disguised as a healthy one.
+  const todayTokens = Number(cell.usage?.today?.tokens) || 0;
+  const usageOnly = !hasCreditsAmount && shown === null && todayTokens > 0;
   if (hasCreditsAmount) {
     value.textContent = balanceDisplay.formatCompactMoney(
       cell.credits.amount, cell.credits.currency, appearance().compactTokenUnits, state.locale
     );
+  } else if (usageOnly) {
+    value.textContent = formatTokens(todayTokens);
+    node.dataset.usageOnly = 'yes';
   } else {
     value.textContent = shown === null ? '--' : `${Math.round(shown)}%`;
   }
@@ -826,8 +836,9 @@ function providerCellNode(cell) {
   // headline that swapped to another account or pool is never animated as one.
   // The figure's roll keys on the same identity for the same reason.
   node.dataset.ringMotionKey = `${cell.id}\0${cell.headlineAccount || ''}\0${cell.headlineWindowKey || ''}`;
-  markRoll(value, `${node.dataset.ringMotionKey}:value`, hasCreditsAmount ? Number(cell.credits.amount) : shown, reading => hasCreditsAmount
-    ? balanceDisplay.formatCompactMoney(reading, cell.credits.currency, appearance().compactTokenUnits, state.locale) : `${Math.round(reading)}%`);
+  markRoll(value, `${node.dataset.ringMotionKey}:value`, hasCreditsAmount ? Number(cell.credits.amount) : (usageOnly ? todayTokens : shown), reading => (hasCreditsAmount
+    ? balanceDisplay.formatCompactMoney(reading, cell.credits.currency, appearance().compactTokenUnits, state.locale)
+    : usageOnly ? formatTokens(reading) : `${Math.round(reading)}%`));
   node.dataset.ringRemaining = cell.remainingPercent === null || cell.remainingPercent === undefined
     ? ''
     : String(cell.remainingPercent);
