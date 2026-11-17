@@ -102,6 +102,12 @@ function usageConfigFromSettings(settings = {}, context = {}) {
     customScanPaths: normalizeCustomScanPaths(settings.customScanPaths),
     allTimeSince: normalizeAllTimeSince(settings.allTimeSince),
     commandTimeoutMs: Number(context.commandTimeoutMs || 120 * 1000),
+    // Price catalogs are refreshed on their own schedule; letting every scan
+    // reach for them again turns one tick into three network waits and the
+    // whole refresh misses its deadline when a host stalls. Cached prices are
+    // what the scan should read, so offline is the default and a settings value
+    // can opt back into per-scan fetches.
+    offlinePricing: settings.offlinePricing !== false,
     deviceId: settings.deviceId || context.defaultDeviceId,
     agentVersion: context.agentVersion,
     agentRuntime: context.agentRuntime || 'electron-widget',
