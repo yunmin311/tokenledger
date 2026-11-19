@@ -32,7 +32,7 @@ const {
   normalizeClientName,
   UNATTRIBUTED_USAGE_CLIENT
 } = require('./usage');
-const { collectWslUsage: collectWslUsageImpl, emptyWslBundle, probeWslState: probeWslStateImpl } = require('./wslUsage');
+const { collectWslUsage: collectWslUsageImpl, emptyWslBundle, probeWslState: probeWslStateImpl, listRunningWslDistros } = require('./wslUsage');
 const { createWatcherHost } = require('./watcherHost');
 const { createSessionActivityScheduler } = require('./sessionActivityScheduler');
 const { activityWatchSources, activityClientsForPath, activityWatchIgnored } = require('./sessionActivityWatch');
@@ -558,7 +558,8 @@ function runTokscale({
   onTerminationUnconfirmed,
   customScanPaths,
   homeDir,
-  workspaces = true
+  workspaces = true,
+  listRunningWslDistros: listDistros
 }) {
   throwIfAborted(signal);
   const command = tokscaleCommand({ customScanPaths, homeDir });
@@ -615,7 +616,13 @@ function runTokscale({
     clients: clientFilter,
     home: homeDir,
     now: Date.now(),
-    projectIdentity
+    projectIdentity,
+    // The desktop app's OpenCode server runs inside WSL by default; its
+    // opencode.db is not visible to tokscale's host scan. The supplement reads
+    // those WAL databases directly (via a local copy), so hand it the distro
+    // enumerator (injectable for tests, else the real one). It discovers homes
+    // and skips them when WSL is absent.
+    listRunningWslDistros: listDistros || listRunningWslDistros
   };
   return runCursorAwareTokscale(clientFilter, () => (
     scan(clientFilter).catch((error) => (
@@ -927,7 +934,8 @@ async function collectUsageOnce(options) {
     customScanPaths: options.customScanPaths,
     homeDir: options.homeDir,
     terminationOptions: options.subprocessTerminationOptions,
-    onTerminationUnconfirmed: () => reportTerminationUnconfirmed('tokscale-scan')
+    onTerminationUnconfirmed: () => reportTerminationUnconfirmed('tokscale-scan'),
+    listRunningWslDistros: options.listRunningWslDistros
   }));
   const runTokscaleFn = async (input) => {
     const json = await runTokscaleScan(input);

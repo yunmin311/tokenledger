@@ -114,3 +114,48 @@ test('missing database degrades to no supplement', { skip: !sqlite }, () => {
   const result = { entries: [] };
   assert.equal(mergeOpenCodeEntries(result, { flags: ['--today'], clients: 'opencode', home, sqlite }), result);
 });
+
+test('WSL home rows are merged with host rows', { skip: !sqlite }, () => {
+  const hostHome = makeHome([assistant('host-s', at(0, 11), 'm', { input: 100 })]);
+  const wslHome = makeHome([assistant('wsl-s', at(0, 12), 'm', { input: 200, output: 20 })]);
+  const entries = opencodeEntries({
+    flags: ['--today'], clients: 'opencode', now: NOW, home: hostHome,
+    wslHomes: [wslHome], sqlite
+  });
+  assert.deepEqual(entries.map((e) => e.sessionId).sort(), ['host-s', 'wsl-s']);
+  const wsl = entries.find((e) => e.sessionId === 'wsl-s');
+  assert.equal(wsl.input, 200);
+  assert.equal(wsl.output, 20);
+});
+
+test('WSL copy uses local temp then cleans up', { skip: !sqlite }, () => {
+  const hostHome = makeHome([]);
+  const wslHome = makeHome([assistant('wsl-s', at(0, 12), 'm', { input: 300 })]);
+  let copiedTo = null;
+  let removed = null;
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-tmp-'));
+  const entries = opencodeEntries({
+    flags: ['--today'], clients: 'opencode', now: NOW, home: hostHome,
+    wslHomes: [wslHome], sqlite,
+    tmpdir: tmpBase,
+    copyFileSync: (src, dest) => { copiedTo = dest; return fs.copyFileSync(src, dest); },
+    rmSync: (dir, opts) => { removed = dir; return fs.rmSync(dir, opts); }
+  });
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].sessionId, 'wsl-s');
+  assert.ok(copiedTo && copiedTo.includes('opencode.db'), 'copy target should be a local opencode.db');
+  assert.ok(removed && fs.existsSync(removed) === false, 'temp dir should be removed after read');
+  fs.rmSync(tmpBase, { recursive: true, force: true });
+});
+
+test('--home scan skips supplement entirely (no WSL double-count)', { skip: !sqlite }, () => {
+  const hostHome = makeHome([assistant('s1', at(0), 'm', { input: 100 })]);
+  const wslHome = makeHome([assistant('s2', at(0), 'm', { input: 200 })]);
+  const result = { entries: [] };
+  const merged = mergeOpenCodeEntries(result, {
+    flags: ['--today', '--home'], clients: 'opencode', now: NOW,
+    home: hostHome, wslHomes: [wslHome], sqlite
+  });
+  assert.equal(merged, result);
+  assert.equal(merged.entries.length, 0);
+});

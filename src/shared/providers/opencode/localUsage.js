@@ -1,29 +1,33 @@
 'use strict';
 
 // OpenCode moved its per-call token accounting out of the on-disk
-// `storage/message` tree and into its own SQLite database
-// (`~/.local/share/opencode/opencode.db`). tokscale still scans the old
-// directory, which no longer exists, so OpenCode contributes zero entries even
-// though the agent is actively writing usage.
+// `storage/message` tree and into its own SQLite database (opencode.db).
+// tokscale still scans the old directory, which no longer exists, so OpenCode
+// contributes zero entries even though the agent is actively writing usage —
+// on both the Windows host and inside WSL (the desktop app's default server).
 //
 // The authoritative rows are the assistant messages in `session_message`:
 // each carries `data.tokens = { input, output, reasoning, cache: { read, write } }`,
 // `data.time.created` and `data.model.id`. Aggregating these per session+model
-// reproduces tokscale's own numbers exactly (verified against the daily
-// archive: 2026-11-18 = 20,710,432 tokens).
+// reproduces tokscale's own numbers exactly (verified: 2026-11-18 = 20,710,432,
+// matching the daily archive).
 //
-// This is a read-only supplement, mirroring providers/antigravity/localUsage.js.
-// It never writes to, migrates, or otherwise touches OpenCode's own data.
+// Read-only supplement. It never writes to, migrates, or otherwise touches
+// OpenCode's own data. WSL databases are copied out to a temp dir first because
+// SQLite cannot read a live WAL file across the \\wsl$ UNC share.
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { normalizeClientName } = require('../../usage');
 const { resolveSqlite, openDb } = require('../../sqliteReadOnly');
+let defaultListDistros = null;
+try { defaultListDistros = require('../../wslUsage').listRunningWslDistros; } catch (_) { /* WSL support optional */ }
 
 const CLIENT = 'opencode';
 const RELATIVE = path.join('.local', 'share', 'opencode', 'opencode.db');
 const MAX_BYTES = 8 * 1024 * 1024 * 1024;
+const WSL_MAX_COPY_BYTES = 512 * 1024 * 1024;
 
 function dbPath(home = os.homedir()) {
   return path.join(home, RELATIVE);
@@ -86,41 +90,27 @@ function num(value) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-// Three period scans and every watch tick ask for the same rows. Key the cache
-// on the db + wal stamps so a freshly written WAL is picked up while an idle
-// multi-gigabyte database is not re-parsed every few seconds.
-let rowCache = null;
-
-function cachedRows(home, deps = {}) {
-  const sqlite = resolveSqlite(deps);
-  if (!sqlite || typeof sqlite.DatabaseSync !== 'function') return [];
-  const file = dbPath(home);
-  let stamp;
+function fileStamp(file, statSync) {
+  const main = statSync(file);
+  if (!main.isFile() || main.size === 0 || main.size > MAX_BYTES) return null;
+  let walStamp = '';
   try {
-    const main = fs.statSync(file);
-    if (!main.isFile() || main.size === 0 || main.size > MAX_BYTES) return [];
-    let walStamp = '';
-    try {
-      const wal = fs.statSync(`${file}-wal`);
-      walStamp = `${wal.size}:${wal.mtimeMs}`;
-    } catch (_) { /* no wal yet */ }
-    stamp = `${main.size}:${main.mtimeMs}:${walStamp}`;
-  } catch (_) {
-    rowCache = null;
-    return [];
-  }
-  if (rowCache && rowCache.file === file && rowCache.stamp === stamp) return rowCache.rows;
+    const wal = statSync(`${file}-wal`);
+    walStamp = `${wal.size}:${wal.mtimeMs}`;
+  } catch (_) { /* no wal yet */ }
+  return `${main.size}:${main.mtimeMs}:${walStamp}`;
+}
 
+// Parse rows from a database file that is safe to open directly (host home, or
+// a local copy of a WSL database).
+function readRows(file, sqlite) {
   let db;
   try {
     db = openDb(file, sqlite);
     const hasTable = Boolean(
       db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_message'").get()
     );
-    if (!hasTable) {
-      rowCache = { file, stamp, rows: [] };
-      return [];
-    }
+    if (!hasTable) return [];
     const raw = db.prepare(
       `SELECT session_id, type, time_created, data FROM session_message
        WHERE type = 'assistant' AND data LIKE '%tokens%'`
@@ -153,10 +143,7 @@ function cachedRows(home, deps = {}) {
         cost: num(data.cost)
       });
     }
-    rowCache = { file, stamp, rows };
     return rows;
-  } catch (_) {
-    return [];
   } finally {
     if (db) {
       try { db.close(); } catch (_) { /* best effort */ }
@@ -164,13 +151,105 @@ function cachedRows(home, deps = {}) {
   }
 }
 
+// Host database: read in place, cached on its own file stamp.
+const hostCache = new Map();
+function cachedHostRows(home, deps) {
+  const sqlite = resolveSqlite(deps);
+  if (!sqlite || typeof sqlite.DatabaseSync !== 'function') return [];
+  const file = dbPath(home);
+  const statSync = deps.statSync || fs.statSync;
+  let stamp;
+  try { stamp = fileStamp(file, statSync); } catch (_) { hostCache.delete(file); return []; }
+  if (!stamp) { hostCache.delete(file); return []; }
+  const hit = hostCache.get(file);
+  if (hit && hit.stamp === stamp) return hit.rows;
+  try {
+    const rows = readRows(file, sqlite);
+    hostCache.set(file, { stamp, rows });
+    return rows;
+  } catch (_) {
+    return [];
+  }
+}
+
+// WSL databases: copy db + wal + shm to a local temp dir, then read. SQLite
+// cannot lock the live WAL over a UNC share, but a local copy is self-consistent.
+const wslCache = new Map();
+function cachedWslRows(wslHome, deps) {
+  const sqlite = resolveSqlite(deps);
+  if (!sqlite || typeof sqlite.DatabaseSync !== 'function') return [];
+  const statSync = deps.statSync || fs.statSync;
+  const copyFileSync = deps.copyFileSync || fs.copyFileSync;
+  const mkdtempSync = deps.mkdtempSync || fs.mkdtempSync;
+  const rmSync = deps.rmSync || fs.rmSync;
+  const existsSync = deps.existsSync || fs.existsSync;
+  const tmpRoot = deps.tmpdir || os.tmpdir();
+  const file = dbPath(wslHome);
+  let stamp;
+  try {
+    stamp = fileStamp(file, statSync);
+    if (stamp) {
+      try { stamp += `:${statSync(`${file}-shm`).size}`; } catch (_) { /* no shm */ }
+    }
+  } catch (_) { stamp = null; }
+  if (!stamp) { wslCache.delete(file); return []; }
+  const hit = wslCache.get(file);
+  if (hit && hit.stamp === stamp) return hit.rows;
+
+  let work = null;
+  try {
+    // Guard against pathological sizes before copying anything.
+    const mainSize = statSync(file).size;
+    let walSize = 0;
+    try { walSize = statSync(`${file}-wal`).size; } catch (_) { /* no wal */ }
+    if (mainSize + walSize > WSL_MAX_COPY_BYTES) return [];
+    work = mkdtempSync(path.join(tmpRoot, 'tm-oc-wsl-'));
+    const localFile = path.join(work, 'opencode.db');
+    for (const suffix of ['', '-wal', '-shm']) {
+      try { copyFileSync(`${file}${suffix}`, `${localFile}${suffix}`); } catch (_) { /* optional suffixes */ }
+    }
+    if (!existsSync(localFile)) return [];
+    const rows = readRows(localFile, sqlite);
+    wslCache.set(file, { stamp, rows });
+    return rows;
+  } catch (_) {
+    return [];
+  } finally {
+    if (work) {
+      try { rmSync(work, { recursive: true, force: true }); } catch (_) { /* best effort */ }
+    }
+  }
+}
+
+// Default WSL home discovery. Injected so tests (and sandboxed shells where
+// reg.exe is blocked) can supply a fixed list. Mirrors wslUsage.js: enumerate
+// running distros, then \\wsl$\<distro>\home\<user>.
+function defaultWslHomes(deps = {}) {
+  const readdirSync = deps.readdirSync || fs.readdirSync;
+  const existsSync = deps.existsSync || fs.existsSync;
+  const listDistros = deps.listRunningWslDistros;
+  if (typeof listDistros !== 'function') return [];
+  let distros;
+  try { distros = listDistros(); } catch (_) { return []; }
+  const homes = [];
+  for (const distro of distros || []) {
+    const homeRoot = `\\\\wsl$\\${distro}\\home`;
+    try {
+      for (const user of readdirSync(homeRoot)) {
+        const home = path.join(homeRoot, String(user));
+        if (existsSync(dbPath(home))) homes.push(home);
+      }
+    } catch (_) { /* distro has no readable /home */ }
+    const rootHome = `\\\\wsl$\\${distro}\\root`;
+    if (existsSync(dbPath(rootHome))) homes.push(rootHome);
+  }
+  return homes;
+}
+
 function isoFromMs(ms) {
   return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : '';
 }
 
-// One entry per session and model — the shape tokscale's own
-// `--group-by session,model` output uses, so downstream aggregation cannot
-// tell the two sources apart.
 function entriesForWindow(rows, { from, to }) {
   const buckets = new Map();
   for (const row of rows) {
@@ -213,9 +292,28 @@ function entriesForWindow(rows, { from, to }) {
   }));
 }
 
-function opencodeEntries({ flags, clients, now = Date.now(), home, sqlite } = {}) {
+function opencodeEntries(options = {}) {
+  const {
+    flags, clients, now = Date.now(), home,
+    wslHomes: wslHomesOption,
+    listRunningWslDistros,
+    sqlite, statSync, copyFileSync, mkdtempSync, rmSync, readdirSync, existsSync, tmpdir
+  } = options;
   if (!requestsClient(clients)) return [];
-  const rows = cachedRows(home, { sqlite }).filter((row) => row.at <= now);
+  const deps = { sqlite, statSync, copyFileSync, mkdtempSync, rmSync, readdirSync, existsSync, tmpdir };
+  let rows = cachedHostRows(home, deps);
+  const wslHomes = typeof wslHomesOption === 'function'
+    ? wslHomesOption(deps)
+    : Array.isArray(wslHomesOption)
+      ? wslHomesOption
+      : defaultWslHomes({
+          ...deps,
+          listRunningWslDistros: listRunningWslDistros || defaultListDistros
+        });
+  for (const wslHome of wslHomes || []) {
+    for (const row of cachedWslRows(wslHome, deps)) rows.push(row);
+  }
+  rows = rows.filter((row) => row.at <= now);
   if (rows.length === 0) return [];
   return entriesForWindow(rows, windowStart(flags, now));
 }
@@ -225,8 +323,9 @@ function opencodeEntries({ flags, clients, now = Date.now(), home, sqlite } = {}
 // filled from the database.
 function mergeOpenCodeEntries(result, options = {}) {
   if (!result || !Array.isArray(result.entries)) return result;
-  // A `--home` scan reads another machine's files; this database always
-  // describes this Windows home, so adding it would double-count.
+  // A `--home` scan reads another machine's files; this supplement already
+  // reads the Windows host and all running WSL homes directly, so adding it to
+  // a --home result would double-count.
   if (Array.isArray(options.flags) && options.flags.includes('--home')) return result;
   const nativeSessions = new Set();
   let nativeHasClient = false;
@@ -254,5 +353,6 @@ module.exports = {
   opencodeEntries,
   mergeOpenCodeEntries,
   dbPath,
-  windowStart
+  windowStart,
+  defaultWslHomes
 };
