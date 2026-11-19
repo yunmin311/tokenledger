@@ -47,6 +47,7 @@ const { antigravityDataRoots, createAntigravitySelfSync } = require('./providers
 const { createTraeSelfSync } = require('./providers/trae/selfSync');
 const { antigravityConversationSummaryCandidates } = require('./providers/antigravity/sessionMetadata');
 const { mergeAntigravityEntries } = require('./providers/antigravity/localUsage');
+const { mergeOpenCodeEntries } = require('./providers/opencode/localUsage');
 const { withCursorLifecycle } = require('./providers/cursor/lifecycle');
 const { createCursorSelfSync } = require('./providers/cursor/selfSync');
 const { cursorDesktopWatchRoots, isCursorDesktopStateWrite } = require('./providers/cursor/desktopState');
@@ -609,6 +610,13 @@ function runTokscale({
     now: Date.now(),
     projectIdentity
   });
+  const supplementOptions = {
+    flags,
+    clients: clientFilter,
+    home: homeDir,
+    now: Date.now(),
+    projectIdentity
+  };
   return runCursorAwareTokscale(clientFilter, () => (
     scan(clientFilter).catch((error) => (
       retryWithKnownCapabilities(error, requested, command, { entries: [] }, (filtered) => (
@@ -618,7 +626,9 @@ function runTokscale({
         onTerminationUnconfirmed
       })
     ))
-  ), signal).then(withLocalAntigravity);
+  ), signal)
+    .then(withLocalAntigravity)
+    .then((result) => mergeOpenCodeEntries(result, supplementOptions));
 }
 
 function runTokscaleGraph({ clients, commandTimeoutMs, signal, terminationOptions, onTerminationUnconfirmed, customScanPaths, homeDir }) {
