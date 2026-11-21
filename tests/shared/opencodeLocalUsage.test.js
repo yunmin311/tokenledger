@@ -148,6 +148,27 @@ test('WSL copy uses local temp then cleans up', { skip: !sqlite }, () => {
   fs.rmSync(tmpBase, { recursive: true, force: true });
 });
 
+test('repeated scans do not accumulate WSL rows into the host cache', { skip: !sqlite }, () => {
+  const hostHome = makeHome([]);
+  const wslHome = makeHome([
+    assistant('wsl-a', at(0, 12), 'm', { input: 100, cacheRead: 1000 }),
+    assistant('wsl-b', at(0, 13), 'm', { input: 200, cacheRead: 2000 })
+  ]);
+  const call = () => {
+    const e = opencodeEntries({
+      flags: ['--today'], clients: 'opencode', now: NOW,
+      home: hostHome, wslHomes: [wslHome], sqlite
+    });
+    return { n: e.length, cr: e.reduce((a, x) => a + x.cacheRead, 0) };
+  };
+  const first = call();
+  const second = call();
+  const third = call();
+  assert.deepEqual(first, second);
+  assert.deepEqual(second, third);
+  assert.equal(first.cr, 3000);
+});
+
 test('--home scan skips supplement entirely (no WSL double-count)', { skip: !sqlite }, () => {
   const hostHome = makeHome([assistant('s1', at(0), 'm', { input: 100 })]);
   const wslHome = makeHome([assistant('s2', at(0), 'm', { input: 200 })]);

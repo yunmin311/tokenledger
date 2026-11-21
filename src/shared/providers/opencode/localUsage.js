@@ -301,7 +301,10 @@ function opencodeEntries(options = {}) {
   } = options;
   if (!requestsClient(clients)) return [];
   const deps = { sqlite, statSync, copyFileSync, mkdtempSync, rmSync, readdirSync, existsSync, tmpdir };
-  let rows = cachedHostRows(home, deps);
+  // Copy the cached host array before appending WSL rows. Pushing into the
+  // cached array itself would mutate the cache and duplicate WSL usage on
+  // every subsequent scan, inflating month/allTime over a long-running app.
+  let rows = [...cachedHostRows(home, deps)];
   const wslHomes = typeof wslHomesOption === 'function'
     ? wslHomesOption(deps)
     : Array.isArray(wslHomesOption)
