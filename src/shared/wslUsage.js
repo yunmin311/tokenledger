@@ -1,6 +1,8 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { throwIfAborted } = require('./abortSignal');
 const { emptyPeriod, extractUsageFromTokscale, mergePeriods } = require('./usage');
@@ -11,6 +13,13 @@ const { isMcodeProfileDir } = require('./providers/mcode/paths');
 const WSL_EXCLUDED_CLIENTS = new Set([REASONIX_CLIENT, 'catpaw', 'qodercn']);
 
 const LXSS_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss';
+
+// A WSL --home scan re-parses every rollout file in the distro's home, which
+// takes ~100s on a large Codex/OpenCode history. The host's 120s command
+// timeout left too little headroom and the scan timed out on every window,
+// leaving the WSL bundle empty even though the data was readable. Floor the
+// per-window timeout so a slow-but-progressing scan can finish.
+const WSL_WINDOW_TIMEOUT_FLOOR_MS = 180 * 1000;
 
 // Default command runner. reg output is ANSI/utf8; wsl.exe output is UTF-16LE.
 // stdin is NUL ('ignore') so a non-WSL wsl.exe stub cannot block on "press any
@@ -28,6 +37,35 @@ function defaultExec(cmd, args) {
 
 function emptyWslBundle() {
   return { today: emptyPeriod(), month: emptyPeriod(), allTime: emptyPeriod() };
+}
+
+// WSL scan failures were previously invisible: the catch below only forwarded
+// to a logger that the packaged app sends to a console nobody reads. Append a
+// bounded diagnostic to the temp dir so a failing scan can be diagnosed from
+// outside the app. Diagnostics must never throw or slow the scan down.
+const DIAG_MAX_BYTES = 256 * 1024;
+
+function wslDiagFile() {
+  return path.join(os.tmpdir(), 'token-monitor-wsl-diag.log');
+}
+
+function appendWslDiag(line, deps = {}) {
+  const write = deps.writeDiag;
+  if (typeof write === 'function') {
+    try { write(line); } catch (_) { /* diagnostics must never throw */ }
+    return;
+  }
+  if (deps.diag === false) return;
+  try {
+    const file = wslDiagFile();
+    let prev = '';
+    try {
+      const stat = fs.statSync(file);
+      if (stat.size <= DIAG_MAX_BYTES) prev = fs.readFileSync(file, 'utf8');
+    } catch (_) { /* first write */ }
+    const next = `${prev}[${new Date().toISOString()}] ${line}\n`;
+    fs.writeFileSync(file, next.slice(-DIAG_MAX_BYTES), 'utf8');
+  } catch (_) { /* diagnostics must never throw */ }
 }
 
 // Install-proof gate: reg.exe is read-only and cannot trigger a WSL install. If
@@ -147,45 +185,90 @@ async function collectWslUsage(options = {}, deps = {}) {
   const clientsCsv = String(clients || '').split(',').map((c) => c.trim()).filter(Boolean)
     .filter((client) => !WSL_EXCLUDED_CLIENTS.has(client))
     .join(',');
-  for (const home of wslUsageHomes(deps)) {
+  const homes = wslUsageHomes(deps);
+  appendWslDiag(
+    `scan start clients=${clientsCsv} homes=${homes.length}${homes.length ? ` [${homes.join(', ')}]` : ''}`,
+    deps
+  );
+  for (const home of homes) {
     throwIfAborted(options.signal, 'WSL usage scan aborted');
     // Attribution is marker-based, independent of whether a parser returns data.
     const homeDataClients = homeHasData(home, existsSync, readdirSync);
+    appendWslDiag(`home ${home} markers=[${homeDataClients.join(',')}]`, deps);
     for (const id of homeDataClients) {
       if (tracked.has(id)) detected.add(id);
     }
     // Tokscale 4.6+ keeps explicit --home scans isolated from host-native roots,
     // so every requested client can be passed through for each discovered home.
     // Keep the empty guard because an empty --client expands to all clients.
-    if (clientsCsv.length === 0 || typeof runTokscale !== 'function') continue;
-    try {
-      // Serial on purpose (issue #15): never run these concurrently.
-      const todayJson = await runTokscale({ clients: clientsCsv, flags: ['--today', '--home', home], commandTimeoutMs, signal: options.signal });
-      throwIfAborted(options.signal, 'WSL usage scan aborted');
-      const monthJson = await runTokscale({ clients: clientsCsv, flags: ['--month', '--home', home], commandTimeoutMs, signal: options.signal });
-      throwIfAborted(options.signal, 'WSL usage scan aborted');
-      const allTimeJson = await runTokscale({ clients: clientsCsv, flags: ['--since', allTimeSince, '--home', home], commandTimeoutMs, signal: options.signal });
-      throwIfAborted(options.signal, 'WSL usage scan aborted');
-      const periods = {
-        today: extractUsageFromTokscale(todayJson),
-        month: extractUsageFromTokscale(monthJson),
-        allTime: extractUsageFromTokscale(allTimeJson)
-      };
-      if (typeof decoratePeriods === 'function') decoratePeriods(periods, home);
-      bundle.today = mergePeriods(bundle.today, periods.today);
-      bundle.month = mergePeriods(bundle.month, periods.month);
-      bundle.allTime = mergePeriods(bundle.allTime, periods.allTime);
-    } catch (error) {
-      throwIfAborted(options.signal, 'WSL usage scan aborted');
-      if (typeof logger === 'function') logger(`wsl usage scan failed for ${home}: ${error.message}`);
+    if (clientsCsv.length === 0 || typeof runTokscale !== 'function') {
+      appendWslDiag(`home ${home} skipped clientsCsv=${clientsCsv.length} runTokscale=${typeof runTokscale}`, deps);
+      continue;
     }
+    const startedAt = Date.now();
+    let loggedFailure = false;
+    // Each window is caught independently. A WSL scan is slow (tens of seconds
+    // per window on a large home), so a slow --since leg used to time out and
+    // discard the today/month results that had already succeeded. Keeping them
+    // is what lets the panel show today's usage at all.
+    const runWindow = async (flags, label) => {
+      try {
+        // Serial on purpose (issue #15): never run these concurrently.
+        const json = await runTokscale({
+          clients: clientsCsv,
+          flags: [...flags, '--home', home],
+          commandTimeoutMs: Math.max(Number(commandTimeoutMs) || 0, WSL_WINDOW_TIMEOUT_FLOOR_MS),
+          signal: options.signal
+        });
+        throwIfAborted(options.signal, 'WSL usage scan aborted');
+        return json;
+      } catch (error) {
+        throwIfAborted(options.signal, 'WSL usage scan aborted');
+        appendWslDiag(
+          `home ${home} ${label} FAILED at ${Date.now() - startedAt}ms ${error && error.message}${error && error.code ? ` code=${error.code}` : ''}`,
+          deps
+        );
+        // The diag file records every failed window; the logger reports the
+        // home once so a slow leg cannot flood the console with duplicates.
+        if (!loggedFailure && typeof logger === 'function') {
+          loggedFailure = true;
+          logger(`wsl usage scan failed for ${home}: ${error.message}`);
+        }
+        return null;
+      }
+    };
+    const todayJson = await runWindow(['--today'], 'today');
+    const monthJson = await runWindow(['--month'], 'month');
+    const allTimeJson = await runWindow(['--since', allTimeSince], 'allTime');
+    if (!todayJson && !monthJson && !allTimeJson) {
+      appendWslDiag(`home ${home} all windows failed ms=${Date.now() - startedAt}`, deps);
+      continue;
+    }
+    const periods = {
+      today: todayJson ? extractUsageFromTokscale(todayJson) : emptyPeriod(),
+      month: monthJson ? extractUsageFromTokscale(monthJson) : emptyPeriod(),
+      allTime: allTimeJson ? extractUsageFromTokscale(allTimeJson) : emptyPeriod()
+    };
+    appendWslDiag(
+      `home ${home} ok ms=${Date.now() - startedAt} today=${periods.today.totalTokens || 0} month=${periods.month.totalTokens || 0} allTime=${periods.allTime.totalTokens || 0}`,
+      deps
+    );
+    if (typeof decoratePeriods === 'function') decoratePeriods(periods, home);
+    bundle.today = mergePeriods(bundle.today, periods.today);
+    bundle.month = mergePeriods(bundle.month, periods.month);
+    bundle.allTime = mergePeriods(bundle.allTime, periods.allTime);
   }
+  appendWslDiag(
+    `scan end detected=[${[...detected].join(',')}] withData=[${Object.keys(bundle.allTime.clients || {}).join(',')}]`,
+    deps
+  );
   return { bundle, detected: [...detected] };
 }
 
 module.exports = {
   WSL_DATA_MARKERS,
   MARKER_CLIENTS,
+  appendWslDiag,
   collectWslUsage,
   emptyWslBundle,
   homeHasData,

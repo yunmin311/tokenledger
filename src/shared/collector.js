@@ -32,7 +32,7 @@ const {
   normalizeClientName,
   UNATTRIBUTED_USAGE_CLIENT
 } = require('./usage');
-const { collectWslUsage: collectWslUsageImpl, emptyWslBundle, probeWslState: probeWslStateImpl, listRunningWslDistros } = require('./wslUsage');
+const { collectWslUsage: collectWslUsageImpl, emptyWslBundle, probeWslState: probeWslStateImpl, listRunningWslDistros, appendWslDiag } = require('./wslUsage');
 const { createWatcherHost } = require('./watcherHost');
 const { createSessionActivityScheduler } = require('./sessionActivityScheduler');
 const { activityWatchSources, activityClientsForPath, activityWatchIgnored } = require('./sessionActivityWatch');
@@ -559,6 +559,7 @@ function runTokscale({
   customScanPaths,
   homeDir,
   workspaces = true,
+  offlinePricing = true,
   listRunningWslDistros: listDistros
 }) {
   throwIfAborted(signal);
@@ -578,7 +579,12 @@ function runTokscale({
   const groupBy = () => (workspaces && workspaceGroupBySupported(command.identity)
     ? TOKSCALE_WORKSPACE_GROUP_BY
     : TOKSCALE_SESSION_GROUP_BY);
-  const runArgs = (filter, grouping) => ['--json', '--client', filter, '--group-by', grouping, ...flags];
+  // Price catalogs are refreshed on their own schedule; a scan must not wait on
+  // them. Without --offline every pass re-fetched the pricing sources, which
+  // pushed a large WSL home from ~98s to well past the 120s command timeout and
+  // discarded the whole scan. `offlinePricing: false` restores network refresh.
+  const offlineArgs = offlinePricing === false ? [] : ['--offline'];
+  const runArgs = (filter, grouping) => ['--json', '--client', filter, '--group-by', grouping, ...offlineArgs, ...flags];
   const subprocessOptions = {
     operation: 'tokscale scan',
     terminationOptions,
@@ -935,6 +941,7 @@ async function collectUsageOnce(options) {
     homeDir: options.homeDir,
     terminationOptions: options.subprocessTerminationOptions,
     onTerminationUnconfirmed: () => reportTerminationUnconfirmed('tokscale-scan'),
+    offlinePricing: options.offlinePricing,
     listRunningWslDistros: options.listRunningWslDistros
   }));
   const runTokscaleFn = async (input) => {
@@ -1177,6 +1184,10 @@ async function collectUsageOnce(options) {
   let wslBundle = emptyWslBundle();
   let wslDetected = [];
   if (normalizedClients && options.wslScanEnabled !== false) {
+    appendWslDiag(
+      `branch refreshWsl=${Boolean(options.refreshWsl)} hasAnchor=${Boolean(options.wslAnchor)} anchorUsed=${anchorUsed}`,
+      {}
+    );
     if (options.refreshWsl) {
       const wslResult = await collectWsl({
         clients: normalizedClients,
@@ -1252,6 +1263,7 @@ async function collectUsageOnce(options) {
       wslStatus = options.wslStatus;
     } else {
       const probe = probeWslStateFn({});
+      appendWslDiag(`probe=${probe}`, {});
       if (probe !== 'ok') {
         wslStatus = { state: probe, detected: [], withData: [] };
       } else {
