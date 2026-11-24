@@ -461,9 +461,6 @@ function resetTokscaleCapabilityCache() {
 // answer "which project does this session belong to". An upstream build rejects
 // the value outright, so the fallback grouping is the one it has always known.
 const TOKSCALE_SESSION_GROUP_BY = 'client,session,model';
-// Last all-time total written to the tick diagnostic. Module scope so it
-// survives across ticks; only used to decide whether a reading is worth logging.
-let lastDiagAllTime = 0;
 const TOKSCALE_WORKSPACE_GROUP_BY = 'client,workspace,session,model';
 
 // Keyed by binary identity like the client-capability cache: a rejection is a
@@ -3228,21 +3225,6 @@ function startCollector(options) {
           wslStatusAnchor = captured.wslStatus || null;
         }
         if (titlesChanged || projectsChanged || sourcesChanged || identitiesUpgraded) persistAnchor(tickPricingRevision, tickSourceRevision);
-      }
-      // A displayed total that drifts away from the anchor is only reproducible
-      // in a long-running process, so record the tick totals — but only when the
-      // all-time figure jumps by more than 2%. Normal growth (a day's usage) is
-      // under that, so the log stays quiet until something actually compounds.
-      {
-        const tickAllTime = Number(summary.allTime?.totalTokens) || 0;
-        if (!Number.isFinite(lastDiagAllTime) || lastDiagAllTime <= 0
-          || Math.abs(tickAllTime - lastDiagAllTime) / lastDiagAllTime > 0.02) {
-          appendWslDiag(
-            `tick ${reason} anchored=${anchored} today=${summary.today?.totalTokens || 0} month=${summary.month?.totalTokens || 0} allTime=${tickAllTime} prevAllTime=${lastDiagAllTime || 0}`,
-            {}
-          );
-          lastDiagAllTime = tickAllTime;
-        }
       }
       const transformedSummary = await onUpdate?.(summary, reason);
       publishedCodexVisibilityRevision = visibilityRevision;
