@@ -44,11 +44,21 @@
       .sort((a, b) => b.value - a.value || b.cost - a.cost || a.name.localeCompare(b.name));
   }
 
+  // Antigravity's agent-spawned subagent conversations record no model at all,
+  // so its usage export lands them in the literal `unknown` bucket. Those are
+  // real tokens and stay in the tool total, but the row is not a model the tool
+  // ran: listing it under the tool reads as an unclassified slice. Hide it
+  // here only — the aggregate model ranking keeps the bucket.
+  const HIDDEN_MODEL_ROWS = { antigravity: new Set(['unknown']) };
+
   function visibleModelRowsForTool(period, client, formatCost) {
-    return usageAttributionRowsApi.visibleAttributionRows(
+    const rows = usageAttributionRowsApi.visibleAttributionRows(
       modelRowsForTool(period, client),
       formatCost
     );
+    const hidden = HIDDEN_MODEL_ROWS[String(client || '').trim()];
+    if (!hidden) return rows;
+    return rows.filter((row) => !hidden.has(String(row.key || '').toLowerCase()));
   }
 
   function detailPercentLabel(value) {

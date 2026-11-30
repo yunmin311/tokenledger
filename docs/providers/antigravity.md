@@ -47,6 +47,8 @@ The merge is a fallback, not a second source: entries for sessions tokscale alre
 
 Rows carry the standard session fields (`sessionId`, `startedAt`, `lastUsedAt`, `messageCount`) so they reach the Sessions view, and a non-empty `project` is resolved through the shared `projectIdentity()` so they reach Projects with the same id other clients use. These model names are not priced, so their tokens are reported as unpriced rather than silently costed at zero. Daily history is built from tokscale's graph, so a session filled only from the export counts in the periods but not in the heatmap.
 
+Every exported call must carry a `model`. A call without one cannot be attributed, so the collector counts it in the `unknown` bucket — and since a subagent conversation that records no model is not a model the tool ran, the tool-details model list hides that bucket for this client while the tokens stay in the tool total. `scripts/check-antigravity-usage.js` reports empty-model rows and exits non-zero; `--since YYYY-MM-DD` scopes the verdict to calls from that date so an already-known gap does not hide new ones.
+
 ### Watch behavior
 
 The native roots are watched so that a change there triggers an Antigravity-targeted refresh. Reading them is not quite write-free: the extension keeps one SQLite database per conversation in WAL mode, and each read-only scan rewrites every conversation's `*.db-shm` wal-index. The collector therefore drops `-shm` events for Antigravity (`SELF_WATCHED_SQLITE_SIDECAR_CLIENTS`); otherwise every scan would schedule the next one, about every 2 s, with nothing new to collect. Real activity still arrives through the `*.db` and `*.db-wal` files.
