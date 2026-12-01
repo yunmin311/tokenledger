@@ -1,9 +1,10 @@
 name: Star History
 
 on:
-  schedule:
-    # 03:17 in Hong Kong; a non-zero minute avoids GitHub's top-of-hour peak.
-    - cron: '17 19 * * *'
+  # Manual only. This fork's READMEs embed the upstream star-history branch, so a
+  # nightly run here generated a chart nothing referenced and mailed a failure
+  # every night. Add a `schedule:` trigger back when this repository publishes
+  # its own chart.
   workflow_dispatch:
     inputs:
       dry_run:

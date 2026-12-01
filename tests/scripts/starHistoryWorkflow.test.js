@@ -10,8 +10,8 @@ const workflow = fs.readFileSync(
   'utf8',
 );
 
-test('Star History runs daily and manually without per-star automation', () => {
-  assert.match(workflow, /cron: '17 19 \* \* \*'/);
+test('Star History stays manual-only without per-star automation', () => {
+  assert.doesNotMatch(workflow, /\bcron:/);
   assert.match(workflow, /workflow_dispatch:/);
   assert.doesNotMatch(workflow, /\bwatch:/);
   assert.doesNotMatch(workflow, /\*\/6/);
