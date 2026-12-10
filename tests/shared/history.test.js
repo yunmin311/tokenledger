@@ -82,6 +82,15 @@ const SAMPLE = {
   ]
 };
 
+test('parseGraphResult folds antigravity unknown rows onto a real model', () => {
+  const { contributions } = parseGraphResult(graphFromDays([
+    { date: '2026-11-13', client: 'antigravity-cli', model: 'unknown', tokens: 3053, messages: 2 }
+  ]));
+  assert.equal(contributions[0].tokens, 3053);
+  assert.equal(contributions[0].perModel.unknown, undefined);
+  assert.equal(contributions[0].perModel['gemini 4 neon (high)'].tokens, 3053);
+});
+
 test('parseGraphResult folds client rows into perClient/perModel and derives day totals', () => {
   const { contributions } = parseGraphResult(SAMPLE);
   assert.equal(contributions.length, 1);

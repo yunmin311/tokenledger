@@ -27,10 +27,20 @@ function normalizeTokscaleClientName(value) {
   return TOKSCALE_CLIENT_ALIASES.get(raw) || raw;
 }
 
+// Antigravity's conversation database can omit the model for a resumed or
+// agent-spawned session, so the graph and the daily archive would otherwise
+// record a literal `unknown` row that no later scan can repair. Fold it onto a
+// real model here, where both the graph display and the archive normalize.
+const ANTIGRAVITY_UNKNOWN_MODEL = 'gemini 4 neon (high)';
+
 function normalizeTokscaleModelNameForClient(value, client) {
+  const normalizedClient = normalizeTokscaleClientName(client);
   const model = String(value ?? '').trim();
-  if (normalizeTokscaleClientName(client) === 'cursor' && /^(?:auto|default)$/i.test(model)) {
+  if (normalizedClient === 'cursor' && /^(?:auto|default)$/i.test(model)) {
     return 'cursor-auto';
+  }
+  if (normalizedClient === 'antigravity' && (!model || /^unknown$/i.test(model))) {
+    return ANTIGRAVITY_UNKNOWN_MODEL;
   }
   return model;
 }
