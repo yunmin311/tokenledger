@@ -5,7 +5,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { antigravityEntries, mergeAntigravityEntries, usagePath, windowStart } = require('../../src/shared/providers/antigravity/localUsage');
+const {
+  antigravityEntries,
+  mergeAntigravityEntries,
+  normalizeAntigravityUnknownModels,
+  usagePath,
+  windowStart
+} = require('../../src/shared/providers/antigravity/localUsage');
 const { projectIdentity } = require('../../src/shared/sessionMetadata');
 
 const NOW = new Date(2026, 10, 14, 12, 0, 0).getTime();
@@ -42,6 +48,37 @@ function record(overrides = {}) {
 }
 
 const options = { now: NOW, clients: 'antigravity', projectIdentity };
+
+test('unknown antigravity rows resolve from the session transcript before capture', (t) => {
+  const home = fixture(t);
+  const writeTranscript = (sessionId, steps) => {
+    const dir = path.join(home, '.gemini', 'antigravity', 'brain', sessionId,
+      '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'transcript.jsonl'), steps.map((step) => JSON.stringify(step)).join('\n') + '\n');
+  };
+  const selection = (model) => ({
+    type: 'USER_INPUT',
+    content: `The user changed setting \`Model Selection\` from Claude Opus 5.5 (Medium) to ${model}. No need to comment on this change if the user doesn't ask about it.`
+  });
+  writeTranscript('planner', [
+    selection('Gemini 4 Hydrogen (Low)'),
+    { type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon-medium' }
+  ]);
+  writeTranscript('selection', [selection('Gemini 4 Hydrogen (Low)')]);
+  const result = { entries: [
+    { client: 'antigravity', sessionId: 'planner', model: 'unknown', input: 10, output: 0 },
+    { client: 'antigravity', sessionId: 'selection', model: '', input: 20, output: 0 },
+    { client: 'antigravity', sessionId: 'missing', model: 'unknown', input: 30, output: 0 },
+    { client: 'claude', sessionId: 'other', model: 'unknown', input: 40, output: 0 }
+  ] };
+  const normalized = normalizeAntigravityUnknownModels(result, { home });
+  assert.equal(normalized.entries[0].model, 'gemini 4 neon (medium)');
+  assert.equal(normalized.entries[1].model, 'gemini 4 hydrogen (low)');
+  assert.equal(normalized.entries[2].model, 'gemini 4 neon (high)');
+  assert.equal(normalized.entries[3].model, 'unknown');
+  assert.equal(normalized.entries[0].input, 10);
+});
 
 test('groups the export per session and model so session rows survive', (t) => {
   const home = fixture(t, [

@@ -27,6 +27,97 @@ function usagePath(home = os.homedir()) {
   return path.join(home, RELATIVE);
 }
 
+// Tokscale parses the conversation databases directly. A session whose model
+// never made it into that database (a resumed old conversation, an
+// agent-spawned subagent) still reports its token counts, but under the literal
+// `unknown` model. The transcript next to it records the model the call
+// actually used, so resolve those rows before they reach the anchor instead of
+// leaving an unclassified model row that cannot be fixed in the archive later.
+const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
+const UNKNOWN_MODEL_FALLBACK = 'gemini 4 neon (high)';
+const MODEL_SLUG_DISPLAY = {
+  'claude-opus-5-5-medium': 'Claude Opus 5.5 (Medium)',
+  'claude-opus-5-5-high': 'Claude Opus 5.5 (High)',
+  'gemini-4-hydrogen-low': 'Gemini 4 Hydrogen (Low)',
+  'gemini-4-hydrogen-medium': 'Gemini 4 Hydrogen (Medium)',
+  'gemini-4-hydrogen-high': 'Gemini 4 Hydrogen (High)',
+  'gemini-4-hydrogen-xhigh': 'Gemini 4 Hydrogen (XHigh)',
+  'gemini-4-argon-medium': 'Gemini 4 Argon (Medium)',
+  'gemini-4-neon-medium': 'Gemini 4 Neon (Medium)',
+  'gemini-4-neon-high': 'Gemini 4 Neon (High)'
+};
+const transcriptModelCache = new Map();
+
+function transcriptPath(home, sessionId) {
+  return path.join(home, '.gemini', 'antigravity', 'brain', sessionId,
+    '.system_generated', 'logs', 'transcript.jsonl');
+}
+
+function normalizeModelName(value) {
+  const cleaned = String(value || '').trim();
+  if (!cleaned) return '';
+  return String(MODEL_SLUG_DISPLAY[cleaned] || cleaned).toLowerCase();
+}
+
+function modelFromTranscript(home, sessionId) {
+  const file = transcriptPath(home, sessionId);
+  let stat;
+  try {
+    stat = fs.statSync(file);
+  } catch (_) {
+    return '';
+  }
+  if (!stat.isFile() || stat.size === 0 || stat.size > TRANSCRIPT_MAX_BYTES) return '';
+  const stamp = `${stat.size}:${stat.mtimeMs}`;
+  const cached = transcriptModelCache.get(file);
+  if (cached && cached.stamp === stamp) return cached.model;
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (_) {
+    return '';
+  }
+  let selected = '';
+  let planned = '';
+  for (const line of String(text).split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let step;
+    try {
+      step = JSON.parse(trimmed);
+    } catch (_) {
+      continue;
+    }
+    if (step?.type === 'USER_INPUT') {
+      const match = String(step.content || '')
+        .match(/changed setting `Model Selection` from .*? to (.+?)\.\s*No need to comment/);
+      if (match) selected = match[1];
+    } else if (step?.type === 'PLANNER_RESPONSE' && step.status === 'DONE') {
+      const raw = String(step.model || '').trim();
+      if (raw) planned = raw;
+    }
+  }
+  const model = normalizeModelName(planned) || normalizeModelName(selected);
+  transcriptModelCache.set(file, { stamp, model });
+  return model;
+}
+
+function normalizeAntigravityUnknownModels(result, options = {}) {
+  if (!result || !Array.isArray(result.entries)) return result;
+  const home = options.home || os.homedir();
+  let changed = false;
+  const entries = result.entries.map((entry) => {
+    if (normalizeClientName(entry?.client) !== CLIENT) return entry;
+    const model = String(entry?.model || '').trim();
+    if (model && model.toLowerCase() !== 'unknown') return entry;
+    const sessionId = String(entry?.sessionId || '').trim();
+    const resolved = (sessionId && modelFromTranscript(home, sessionId)) || UNKNOWN_MODEL_FALLBACK;
+    changed = true;
+    return { ...entry, model: resolved };
+  });
+  return changed ? { ...result, entries } : result;
+}
+
 function localDayStart(now) {
   const date = new Date(now);
   date.setHours(0, 0, 0, 0);
@@ -226,4 +317,10 @@ function mergeAntigravityEntries(result, options = {}) {
   return { ...result, entries: [...result.entries, ...extra] };
 }
 
-module.exports = { antigravityEntries, mergeAntigravityEntries, usagePath, windowStart };
+module.exports = {
+  antigravityEntries,
+  mergeAntigravityEntries,
+  normalizeAntigravityUnknownModels,
+  usagePath,
+  windowStart
+};
