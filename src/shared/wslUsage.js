@@ -18,8 +18,11 @@ const LXSS_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss';
 // takes ~100s on a large Codex/OpenCode history. The host's 120s command
 // timeout left too little headroom and the scan timed out on every window,
 // leaving the WSL bundle empty even though the data was readable. Floor the
-// per-window timeout so a slow-but-progressing scan can finish.
-const WSL_WINDOW_TIMEOUT_FLOOR_MS = 180 * 1000;
+// per-window timeout so a slow-but-progressing scan can finish. The --since
+// window sits right at the old 180s ceiling once the history grows, and a
+// timed-out allTime window used to persist as an empty bundle; 300s leaves
+// headroom without making a genuinely hung scan wait much longer.
+const WSL_WINDOW_TIMEOUT_FLOOR_MS = 300 * 1000;
 
 // Default command runner. reg output is ANSI/utf8; wsl.exe output is UTF-16LE.
 // stdin is NUL ('ignore') so a non-WSL wsl.exe stub cannot block on "press any
