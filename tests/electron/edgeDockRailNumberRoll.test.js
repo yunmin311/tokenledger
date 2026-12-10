@@ -99,8 +99,8 @@ test('the rail rolls its readouts on the shared setting, never on a reveal', () 
   assert.match(dock, /mode: \(\) => tokenNumberAnimationApi\.normalize\(appearance\(\)\.tokenNumberAnimation\)/);
   assert.match(render, /const refilling = animateRingResets\(ringSnapshot\);[\s\S]*skip: \(node\) => refilling\.has\(node\)/,
     'a refill count-up owns its figure from the render that starts it');
-  assert.match(dock, /const hasCreditsAmount = [^\n]+;\s*if \(hasCreditsAmount\) \{/);
-  assert.match(dock, /markRoll\(value, `\$\{node\.dataset\.ringMotionKey\}:value`, hasCreditsAmount \? Number\(cell\.credits\.amount\) : shown, reading => hasCreditsAmount/,
+  assert.match(dock, /const hasCreditsAmount = [^\n]+;[\s\S]*?if \(hasCreditsAmount\) \{/);
+  assert.match(dock, /markRoll\(value, `\$\{node\.dataset\.ringMotionKey\}:value`, hasCreditsAmount \? Number\(cell\.credits\.amount\) : \(usageOnly \? todayTokens : shown\), reading => \(hasCreditsAmount/,
     'a quota figure rolls on the headline identity and the reading it shows');
   assert.match(dock, /ringNumberAnimations\.clear\(\);\s*railNumberRoll\.settle\(\);/, 'reduced motion lands rolling readouts too');
   for (const key of ['value`, cell.totalTokens', 'cost`, cell.costUsd', 'rate`, cell.rate', 'value`, running']) {
