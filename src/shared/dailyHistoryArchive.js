@@ -203,7 +203,46 @@ function normalizeDay(value, fallbackDate = '') {
   };
 }
 
-function normalizeDailyHistoryArchive(value) {
+// A live day is a snapshot of a scan, and a scan bug can write a cumulative
+// counter into one model of that day (OpenCode's WAL once did). The graph-built
+// `days` entry is the durable answer for a finished day, so when the live row is
+// implausibly larger than it, repair that model in place. Other live-only models
+// are kept: the archive may not cover every source, and dropping them would lose
+// usage the user can still see in the live period. Today's row is in progress
+// and is never repaired.
+const LIVE_DAY_REPAIR_FACTOR = 4;
+const LIVE_DAY_REPAIR_MIN_TOKENS = 1000 * 1000;
+
+function localDateKey(date = new Date()) {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+function repairLiveDayFromArchive(liveDay, archivedDay) {
+  if (!liveDay || !archivedDay) return liveDay;
+  const observations = { ...(liveDay.observations || {}) };
+  let changed = false;
+  for (const [key, archived] of Object.entries(archivedDay.observations || {})) {
+    const live = observations[key];
+    if (!live) continue;
+    const liveTokens = Number(live.tokens) || 0;
+    const archivedTokens = Number(archived.tokens) || 0;
+    if (archivedTokens <= 0) continue;
+    if (liveTokens <= archivedTokens * LIVE_DAY_REPAIR_FACTOR
+      || liveTokens - archivedTokens <= LIVE_DAY_REPAIR_MIN_TOKENS) continue;
+    observations[key] = { ...live, ...archived };
+    changed = true;
+  }
+  if (!changed) return liveDay;
+  return {
+    ...liveDay,
+    observations,
+    activeTimeMs: Math.max(Number(liveDay.activeTimeMs) || 0, Number(archivedDay.activeTimeMs) || 0)
+  };
+}
+
+function normalizeDailyHistoryArchive(value, options = {}) {
   const normalized = { version: ARCHIVE_VERSION, days: {} };
   if (typeof value?.pricingRevision === 'string') normalized.pricingRevision = value.pricingRevision;
   const source = value?.days && typeof value.days === 'object' ? value.days : {};
@@ -213,9 +252,13 @@ function normalizeDailyHistoryArchive(value) {
   }
   const liveSource = value?.liveDays && typeof value.liveDays === 'object' ? value.liveDays : {};
   const liveDays = {};
+  const todayKey = options.todayKey || localDateKey();
   for (const [date, rawDay] of Object.entries(liveSource)) {
     const day = normalizeDay(rawDay, date);
-    if (day) liveDays[day.date] = day;
+    if (!day) continue;
+    liveDays[day.date] = day.date < todayKey
+      ? repairLiveDayFromArchive(day, normalized.days[day.date])
+      : day;
   }
   if (Object.keys(liveDays).length > 0) normalized.liveDays = liveDays;
   return normalized;

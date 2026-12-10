@@ -56,6 +56,47 @@ function livePeriod(totalTokens, costUsd = 0) {
   };
 }
 
+test('normalize repairs a past live day whose model is a runaway cumulative value', () => {
+  const observation = (client, modelId, tokens, messages = 0) => ({
+    client, modelId, tokens, cost: 0, messages, tokenComponentsAvailable: true
+  });
+  const archivedDay = {
+    date: '2026-11-19',
+    activeTimeMs: 14_801_170,
+    observations: {
+      a: observation('workbuddy', 'hy4-flash-free', 40_754_929, 237),
+      b: observation('opencode', 'hy4-flash-free', 25_961_378, 324)
+    }
+  };
+  const liveDay = {
+    date: '2026-11-19',
+    activeTimeMs: 0,
+    observations: {
+      a: observation('workbuddy', 'hy4-flash-free', 40_754_929),
+      b: observation('opencode', 'hy4-flash-free', 5_508_163_983),
+      c: observation('claude', 'opus', 5_000_000)
+    }
+  };
+  const normalized = normalizeDailyHistoryArchive({
+    version: 1,
+    days: { '2026-11-19': archivedDay },
+    liveDays: { '2026-11-19': liveDay }
+  }, { todayKey: '2026-12-10' });
+  const day = normalized.liveDays['2026-11-19'];
+  const key = (client, model) => JSON.stringify([client, model]);
+  assert.equal(day.observations[key('opencode', 'hy4-flash-free')].tokens, 25_961_378);
+  assert.equal(day.observations[key('workbuddy', 'hy4-flash-free')].tokens, 40_754_929);
+  assert.equal(day.observations[key('claude', 'opus')].tokens, 5_000_000);
+  assert.equal(day.activeTimeMs, 14_801_170);
+
+  const today = normalizeDailyHistoryArchive({
+    version: 1,
+    days: { '2026-12-10': { ...archivedDay, date: '2026-12-10' } },
+    liveDays: { '2026-12-10': { ...liveDay, date: '2026-12-10' } }
+  }, { todayKey: '2026-12-10' });
+  assert.equal(today.liveDays['2026-12-10'].observations[key('opencode', 'hy4-flash-free')].tokens, 5_508_163_983);
+});
+
 test('fresh pricing replaces stale live costs in either direction, including zero, without losing archive-only usage', () => {
   for (const cost of [0, 0.01, 9]) {
     const date = '2026-08-18';
