@@ -61,6 +61,9 @@ function waitForUpdates(updates, count) {
 
 const baseOptions = {
   codexLocalUsageEnabled: false, // Synthetic scans must not import a real supplementary ledger.
+  // Full scans would otherwise probe the developer's real WSL home; these cases
+  // cover the anchor/delta math, not the WSL leg.
+  wslScanEnabled: false,
   clients: 'claude',
   allTimeSince: '2024-01-01',
   commandTimeoutMs: 1000,
