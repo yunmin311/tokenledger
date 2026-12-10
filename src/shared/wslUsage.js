@@ -169,7 +169,7 @@ function probeWslState(deps = {}) {
 }
 
 async function collectWslUsage(options = {}, deps = {}) {
-  const { clients, trackedClients = clients, allTimeSince, commandTimeoutMs, runTokscale, logger, decoratePeriods } = options;
+  const { clients, trackedClients = clients, allTimeSince, commandTimeoutMs, runTokscale, logger, decoratePeriods, fallbackBundle = null } = options;
   const existsSync = deps.existsSync || fs.existsSync;
   const readdirSync = deps.readdirSync || fs.readdirSync;
   const bundle = emptyWslBundle();
@@ -260,6 +260,22 @@ async function collectWslUsage(options = {}, deps = {}) {
     bundle.today = mergePeriods(bundle.today, periods.today);
     bundle.month = mergePeriods(bundle.month, periods.month);
     bundle.allTime = mergePeriods(bundle.allTime, periods.allTime);
+  }
+  // A window that timed out leaves an empty period. Replacing the previous
+  // snapshot with that zero drops the whole WSL contribution from the anchor
+  // and the displayed total until a later scan happens to finish, so keep the
+  // last good period for whichever windows failed. The previous bundle is the
+  // aggregate for every home, so this happens once per scan, never per home.
+  if (fallbackBundle && typeof fallbackBundle === 'object') {
+    const kept = [];
+    for (const period of ['today', 'month', 'allTime']) {
+      if (!(Number(bundle[period]?.totalTokens) > 0)
+        && Number(fallbackBundle[period]?.totalTokens) > 0) {
+        bundle[period] = fallbackBundle[period];
+        kept.push(period);
+      }
+    }
+    if (kept.length > 0) appendWslDiag(`scan kept previous ${kept.join(',')} after empty windows`, deps);
   }
   appendWslDiag(
     `scan end detected=[${[...detected].join(',')}] withData=[${Object.keys(bundle.allTime.clients || {}).join(',')}]`,

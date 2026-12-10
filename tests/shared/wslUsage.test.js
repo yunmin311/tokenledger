@@ -467,6 +467,35 @@ test('collectWslUsage returns empty bundle when no homes', async () => {
   assert.equal(bundle.today.totalTokens, 0);
 });
 
+test('collectWslUsage keeps the previous periods when windows time out', async () => {
+  const home = '\\\\wsl$\\Ubuntu\\home\\u';
+  const fallback = emptyWslBundle();
+  fallback.today.totalTokens = 3;
+  fallback.month.totalTokens = 30;
+  fallback.allTime.totalTokens = 300;
+  const { bundle } = await collectWslUsage(
+    {
+      clients: 'claude',
+      allTimeSince: '2025-01-01',
+      commandTimeoutMs: 1000,
+      fallbackBundle: fallback,
+      runTokscale: async ({ flags }) => {
+        if (flags.includes('--today')) return entriesJson(7);
+        throw new Error('tokscale timed out after 180000ms');
+      }
+    },
+    {
+      platform: 'win32',
+      exec: (cmd) => (cmd === 'reg' ? 'Lxss' : 'Ubuntu\n'),
+      readdirSync: () => ['u'],
+      existsSync: (p) => p === `${home}\\.claude\\projects`
+    }
+  );
+  assert.equal(bundle.today.totalTokens, 7); // fresh window wins
+  assert.equal(bundle.month.totalTokens, 30); // timed-out window keeps the snapshot
+  assert.equal(bundle.allTime.totalTokens, 300);
+});
+
 test('collectWslUsage logs and skips a home that throws, keeps others', async () => {
   const logs = [];
   const deps = {

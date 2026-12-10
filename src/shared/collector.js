@@ -1194,6 +1194,7 @@ async function collectUsageOnce(options) {
         trackedClients: normalizedClients,
         allTimeSince,
         commandTimeoutMs,
+        fallbackBundle: options.previousWslBundle || null,
         signal: options.signal,
         runTokscale: runTokscaleFn,
         logger: options.logger,
@@ -1209,6 +1210,7 @@ async function collectUsageOnce(options) {
         trackedClients: normalizedClients,
         allTimeSince,
         commandTimeoutMs,
+        fallbackBundle: options.previousWslBundle || null,
         signal: options.signal,
         runTokscale: runTokscaleFn,
         logger: options.logger,
@@ -3041,6 +3043,9 @@ function startCollector(options) {
         sessionMetadataFallback,
         todayOnlyAnchor: anchored ? anchor : null,
         wslAnchor: anchored ? wslAnchor : null,
+        // A full scan passes no wslAnchor (it must rescan), but a timed-out
+        // window should still fall back to the last complete WSL snapshot.
+        previousWslBundle: wslAnchor,
         wslStatus: anchored ? wslStatusAnchor : null,
         lastActivityDays: activityDaysAnchor,
         refreshWsl: anchored ? refreshWsl : false,
