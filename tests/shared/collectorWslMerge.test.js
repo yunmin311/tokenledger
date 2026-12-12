@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { collectUsageOnce, localTodayKey } = require('../../src/shared/collector');
+const { collectUsageOnce, localTodayKey, shouldRefreshWsl } = require('../../src/shared/collector');
 const { emptyPeriod } = require('../../src/shared/usage');
 
 function bundleWith(clientTokens) {
@@ -15,6 +15,31 @@ function bundleWith(clientTokens) {
 async function windowsTokscale() {
   return { entries: [{ client: 'claude', sessionId: 's1', model: 'claude-opus-4-8', input: 20, output: 0, cost: 0 }] };
 }
+
+test('WSL refresh waits for the cadence instead of running on every host tick', () => {
+  const now = Date.UTC(2026, 11, 12, 12, 0, 0);
+  assert.equal(shouldRefreshWsl({
+    now,
+    lastFullScanAt: now - 5 * 60 * 1000,
+    anchorToday: true
+  }), false);
+  assert.equal(shouldRefreshWsl({
+    now,
+    lastFullScanAt: now - 61 * 60 * 1000,
+    anchorToday: true
+  }), true);
+  assert.equal(shouldRefreshWsl({
+    now,
+    lastFullScanAt: now - 61 * 60 * 1000,
+    anchorToday: false
+  }), false);
+  assert.equal(shouldRefreshWsl({
+    now,
+    lastFullScanAt: now - 61 * 60 * 1000,
+    lastWslRefreshAt: now - 5 * 60 * 1000,
+    anchorToday: true
+  }), false);
+});
 
 test('full tick merges WSL bundle and marks WSL-only client active', async () => {
   let anchorCaptured = null;
