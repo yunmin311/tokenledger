@@ -168,8 +168,17 @@ function probeWslState(deps = {}) {
   return 'ok';
 }
 
+// A WSL snapshot's month/allTime can cross days safely, but today cannot: an
+// empty today on a new date is the correct answer, not a failed window. Keeping
+// yesterday's today here made the whole morning look like the previous day.
+function keepsWslFallbackPeriod(period, fallbackDayKey = '', currentDayKey = '') {
+  if (period !== 'today') return true;
+  if (!fallbackDayKey || !currentDayKey) return true;
+  return fallbackDayKey === currentDayKey;
+}
+
 async function collectWslUsage(options = {}, deps = {}) {
-  const { clients, trackedClients = clients, allTimeSince, commandTimeoutMs, runTokscale, logger, decoratePeriods, fallbackBundle = null } = options;
+  const { clients, trackedClients = clients, allTimeSince, commandTimeoutMs, runTokscale, logger, decoratePeriods, fallbackBundle = null, fallbackDayKey = '', currentDayKey = '' } = options;
   const existsSync = deps.existsSync || fs.existsSync;
   const readdirSync = deps.readdirSync || fs.readdirSync;
   const bundle = emptyWslBundle();
@@ -269,6 +278,12 @@ async function collectWslUsage(options = {}, deps = {}) {
   if (fallbackBundle && typeof fallbackBundle === 'object') {
     const kept = [];
     for (const period of ['today', 'month', 'allTime']) {
+      if (!keepsWslFallbackPeriod(period, fallbackDayKey, currentDayKey)) {
+        if (Number(fallbackBundle[period]?.totalTokens) > 0) {
+          appendWslDiag('scan dropped previous today across day boundary', deps);
+        }
+        continue;
+      }
       if (!(Number(bundle[period]?.totalTokens) > 0)
         && Number(fallbackBundle[period]?.totalTokens) > 0) {
         bundle[period] = fallbackBundle[period];
@@ -291,6 +306,7 @@ module.exports = {
   collectWslUsage,
   emptyWslBundle,
   homeHasData,
+  keepsWslFallbackPeriod,
   isWslInstalled,
   listRunningWslDistros,
   probeWslState,

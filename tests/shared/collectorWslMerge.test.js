@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { collectUsageOnce, localTodayKey, shouldRefreshWsl } = require('../../src/shared/collector');
+const { collectUsageOnce, localTodayKey } = require('../../src/shared/collector');
+const { keepsWslFallbackPeriod } = require('../../src/shared/wslUsage');
 const { emptyPeriod } = require('../../src/shared/usage');
 
 function bundleWith(clientTokens) {
@@ -16,29 +17,12 @@ async function windowsTokscale() {
   return { entries: [{ client: 'claude', sessionId: 's1', model: 'claude-opus-4-8', input: 20, output: 0, cost: 0 }] };
 }
 
-test('WSL refresh waits for the cadence instead of running on every host tick', () => {
-  const now = Date.UTC(2026, 11, 12, 12, 0, 0);
-  assert.equal(shouldRefreshWsl({
-    now,
-    lastFullScanAt: now - 5 * 60 * 1000,
-    anchorToday: true
-  }), false);
-  assert.equal(shouldRefreshWsl({
-    now,
-    lastFullScanAt: now - 61 * 60 * 1000,
-    anchorToday: true
-  }), true);
-  assert.equal(shouldRefreshWsl({
-    now,
-    lastFullScanAt: now - 61 * 60 * 1000,
-    anchorToday: false
-  }), false);
-  assert.equal(shouldRefreshWsl({
-    now,
-    lastFullScanAt: now - 61 * 60 * 1000,
-    lastWslRefreshAt: now - 5 * 60 * 1000,
-    anchorToday: true
-  }), false);
+test('WSL fallback never carries yesterday today across midnight', () => {
+  assert.equal(keepsWslFallbackPeriod('today', '2026-12-12', '2026-12-13'), false);
+  assert.equal(keepsWslFallbackPeriod('today', '2026-12-13', '2026-12-13'), true);
+  assert.equal(keepsWslFallbackPeriod('month', '2026-12-12', '2026-12-13'), true);
+  assert.equal(keepsWslFallbackPeriod('allTime', '2026-12-12', '2026-12-13'), true);
+  assert.equal(keepsWslFallbackPeriod('today', '', ''), true);
 });
 
 test('full tick merges WSL bundle and marks WSL-only client active', async () => {

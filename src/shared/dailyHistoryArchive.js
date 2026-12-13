@@ -212,6 +212,7 @@ function normalizeDay(value, fallbackDate = '') {
 // and is never repaired.
 const LIVE_DAY_REPAIR_FACTOR = 4;
 const LIVE_DAY_REPAIR_MIN_TOKENS = 1000 * 1000;
+const LIVE_DAY_REPAIR_MIN_ARCHIVED_TOKENS = 10 * 1000 * 1000;
 
 function localDateKey(date = new Date()) {
   const month = String(date.getMonth() + 1).padStart(2, '0');
@@ -229,6 +230,9 @@ function repairLiveDayFromArchive(liveDay, archivedDay) {
     const liveTokens = Number(live.tokens) || 0;
     const archivedTokens = Number(archived.tokens) || 0;
     if (archivedTokens <= 0) continue;
+    // A partially-written graph day is not a trustworthy baseline; only repair
+    // against a day that actually carries a meaningful total.
+    if (archivedTokens < LIVE_DAY_REPAIR_MIN_ARCHIVED_TOKENS) continue;
     if (liveTokens <= archivedTokens * LIVE_DAY_REPAIR_FACTOR
       || liveTokens - archivedTokens <= LIVE_DAY_REPAIR_MIN_TOKENS) continue;
     observations[key] = { ...live, ...archived };

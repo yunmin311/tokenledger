@@ -65,7 +65,8 @@ test('normalize repairs a past live day whose model is a runaway cumulative valu
     activeTimeMs: 14_801_170,
     observations: {
       a: observation('workbuddy', 'hy4-flash-free', 40_754_929, 237),
-      b: observation('opencode', 'hy4-flash-free', 25_961_378, 324)
+      b: observation('opencode', 'hy4-flash-free', 25_961_378, 324),
+      c: observation('codebuddy', 'small-model', 500_000)
     }
   };
   const liveDay = {
@@ -74,7 +75,8 @@ test('normalize repairs a past live day whose model is a runaway cumulative valu
     observations: {
       a: observation('workbuddy', 'hy4-flash-free', 40_754_929),
       b: observation('opencode', 'hy4-flash-free', 5_508_163_983),
-      c: observation('claude', 'opus', 5_000_000)
+      c: observation('claude', 'opus', 5_000_000),
+      d: observation('codebuddy', 'small-model', 5_000_000)
     }
   };
   const normalized = normalizeDailyHistoryArchive({
@@ -87,6 +89,7 @@ test('normalize repairs a past live day whose model is a runaway cumulative valu
   assert.equal(day.observations[key('opencode', 'hy4-flash-free')].tokens, 25_961_378);
   assert.equal(day.observations[key('workbuddy', 'hy4-flash-free')].tokens, 40_754_929);
   assert.equal(day.observations[key('claude', 'opus')].tokens, 5_000_000);
+  assert.equal(day.observations[key('codebuddy', 'small-model')].tokens, 5_000_000);
   assert.equal(day.activeTimeMs, 14_801_170);
 
   const today = normalizeDailyHistoryArchive({

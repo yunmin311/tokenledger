@@ -1177,12 +1177,12 @@ async function collectUsageOnce(options) {
   // above stays exact (issue #15). Merged before deriveClientStatus so a client
   // that only exists inside WSL still reports as active.
   //
-  // Three WSL refresh modes:
-  // 1. refreshWsl (interval anchored tick): scan WSL fresh — the 5-minute interval
-  //    is too long to let WSL go stale, but re-scanning tokscale is avoided.
-  // 2. wslAnchor (watch anchored tick): reuse the frozen snapshot — WSL is heavy
-  //    and watch ticks fire every few seconds.
-  // 3. !anchorUsed (full scan): scan WSL as part of the complete rescan.
+  // WSL refresh modes:
+  // 1. wslAnchor (anchored ticks): reuse the frozen snapshot. The architecture
+  //    contract refreshes WSL only on full ticks; watch/interval ticks must not
+  //    walk the 9P home.
+  // 2. !anchorUsed (full scan): scan WSL as part of the complete rescan.
+  // 3. refreshWsl: explicit refresh for tests/agent paths, not the normal loop.
   const windowsPeriods = { today, month, allTime };
   let wslBundle = emptyWslBundle();
   let wslDetected = [];
@@ -1198,6 +1198,8 @@ async function collectUsageOnce(options) {
         allTimeSince,
         commandTimeoutMs,
         fallbackBundle: options.previousWslBundle || null,
+        fallbackDayKey: options.wslAnchorDateKey || '',
+        currentDayKey: localTodayKey(collectedAt),
         signal: options.signal,
         runTokscale: runTokscaleFn,
         logger: options.logger,
@@ -1214,6 +1216,8 @@ async function collectUsageOnce(options) {
         allTimeSince,
         commandTimeoutMs,
         fallbackBundle: options.previousWslBundle || null,
+        fallbackDayKey: options.wslAnchorDateKey || '',
+        currentDayKey: localTodayKey(collectedAt),
         signal: options.signal,
         runTokscale: runTokscaleFn,
         logger: options.logger,
@@ -2407,25 +2411,7 @@ function collectorAnchorTrust(saved, options = {}) {
 // valid, so a long-running session periodically rescans month/allTime
 // and picks up any changes that the delta-derivation might miss.
 const FULL_SCAN_INTERVAL_MS = 60 * 60 * 1000;
-// The WSL scan walks a 9P home and can take ~9 minutes. Running it on every
-// 5-minute interval tick left no room for the host refresh, so an active
-// Windows agent (Codex, WorkBuddy) did not appear until the WSL scan finished.
-// The hourly full scan already refreshes WSL, so interval ticks stay host-only
-// unless the snapshot is older than this cadence.
-const WSL_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 const SESSION_IDENTITY_VERSION = 2;
-
-function shouldRefreshWsl({
-  now = Date.now(),
-  lastWslRefreshAt = 0,
-  lastFullScanAt = 0,
-  anchorToday = false,
-  intervalMs = WSL_REFRESH_INTERVAL_MS
-} = {}) {
-  if (!anchorToday) return false;
-  const lastWslAt = Math.max(Number(lastWslRefreshAt) || 0, Number(lastFullScanAt) || 0);
-  return now - lastWslAt >= intervalMs;
-}
 
 // Ceiling on how long an unbroken run of watch events may keep deferring the
 // tick. Every event clears the pending debounce timer and re-arms a fresh one,
@@ -2756,7 +2742,6 @@ function startCollector(options) {
   let pricingRevision = pricingFingerprint(options);
   let sourceRevision = catpawSourcesFingerprint(normalizedClients, sourceOptions);
   let lastFullScanAt = 0;
-  let lastWslRefreshAt = 0;
   let pendingWaiters = [];
   let debounceTimer = null;
   // Monotonic ms (performance.now()) by which the current run of watch events
@@ -3065,6 +3050,7 @@ function startCollector(options) {
         sessionMetadataFallback,
         todayOnlyAnchor: anchored ? anchor : null,
         wslAnchor: anchored ? wslAnchor : null,
+        wslAnchorDateKey: anchor?.dateKey || null,
         // A full scan passes no wslAnchor (it must rescan), but a timed-out
         // window should still fall back to the last complete WSL snapshot.
         previousWslBundle: wslAnchor,
@@ -3742,12 +3728,6 @@ function startCollector(options) {
     // lastFullScanAt === 0 means no valid timestamp exists (cold start,
     // unparseable, or future timestamp) — force a full scan immediately.
     const anchorToday = Boolean(!fullScanDue && anchor && anchor.dateKey === localTodayKey());
-    const refreshWsl = shouldRefreshWsl({
-      lastWslRefreshAt,
-      lastFullScanAt,
-      anchorToday
-    });
-    if (refreshWsl) lastWslRefreshAt = Date.now();
     const sourceSelfSync = activityGated ? sourceSyncQueue.takeDue() : null;
     // Smart mode carries the clients its watch events named since the last tick
     // and unions the self-synced ones on top regardless. Their tokscale cache
@@ -3758,7 +3738,7 @@ function startCollector(options) {
     // landing, so targeting alone would still miss the sync output.
     const targetClients = activityGated ? takeWatchClients(selfSyncedClients) : [];
     runTick('interval', {
-      ...(anchorToday ? { todayOnly: true, refreshWsl, targetClients } : {}),
+      ...(anchorToday ? { todayOnly: true, targetClients } : {}),
       ...(sourceSelfSync ? { sourceSelfSync } : {}),
       activityRevision: activityRevisionAtStart
     }).finally(() => {
@@ -3945,7 +3925,6 @@ module.exports = {
   clientsForWatchPath,
   clientWatchCandidates,
   computePeriodWindows,
-  shouldRefreshWsl,
   collectorAnchorTrust,
   pricingFingerprint,
   anchorConfigKey,
