@@ -3606,6 +3606,32 @@ html.is-windows .settings-panel select option {
   text-wrap: pretty;
 }
 
+.initial-loading {
+  display: none;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 0.75rem;
+  pointer-events: none;
+}
+.shell.is-initial-loading .initial-loading { display: flex; }
+.shell.is-initial-loading .breakdown { display: none; }
+.initial-loading-spinner {
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--line);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: initial-loading-spin 0.9s linear infinite;
+}
+@keyframes initial-loading-spin {
+  to { transform: rotate(360deg); }
+}
+
 .home-panel {
   position: relative;
   z-index: 1;

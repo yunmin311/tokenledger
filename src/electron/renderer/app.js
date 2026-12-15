@@ -5843,7 +5843,7 @@ function turnNode(turn) {
 let contentReadySignaled = false;
 
 function signalContentReady() {
-  if (contentReadySignaled || !state.settings || !state.stats) return;
+  if (contentReadySignaled || !state.settings) return;
   contentReadySignaled = true;
   window.tokenMonitor.signalContentReady?.();
 }
@@ -7983,10 +7983,16 @@ function renderAppContent() {
     for (const panel of [els.homePanel, els.breakdown, els.limitsPanel, els.trendsPanel, els.serviceStatusPanel,
       els.sessionDetail, els.sessionDetailHead, els.sessionPagerHost, els.toolDetailFooter, els.projectBreakdownFooter, els.fixedPeriodMessage, els.viewBackRow]) panel?.classList.add('hidden');
     els.shell.classList.remove('home-mode', 'session-mode');
+    els.shell.classList.remove('is-initial-loading');
     renderViewSwitcher(); signalContentReady();
     return;
   }
-  if (!state.stats) return;
+  const initialLoading = !state.stats;
+  els.shell.classList.toggle('is-initial-loading', initialLoading);
+  if (initialLoading) {
+    signalContentReady();
+    return;
+  }
   allTimeSessions.ensure();
   stopHomeSessionRepaint();
   stopSessionStatusRepaint();
