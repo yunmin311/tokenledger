@@ -1,11 +1,12 @@
 'use strict';
 
 const { spawn } = require('node:child_process');
+const { fork } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
-const { customPricingPath } = require('./tokscaleConfig');
+const { customPricingPath, tokscaleConfigDir } = require('./tokscaleConfig');
 const { senpiWatchSources } = require('./providers/senpi/paths');
 const { abortReason, throwIfAborted } = require('./abortSignal');
 const { readJson, sharedDataDir } = require('./config');
@@ -214,17 +215,28 @@ function tokscaleEnvWithBlanksDropped(env, platform = process.platform) {
   return dropped || env;
 }
 
+// A WSL scan passes `--home \\wsl$\...` to tokscale. Its source-message-cache
+// records those UNC paths, and a later host scan then revalidates them: when
+// the 9P share stalls, every host claude/codex scan blocks forever. WSL scans
+// therefore get their own tokscale config dir, keeping \\wsl$ paths out of the
+// cache the host scans read.
+function wslTokscaleConfigDir(env = process.env) {
+  const base = tokscaleConfigDir({ env });
+  return path.join(path.dirname(base), 'tokscale-wsl');
+}
+
 function tokscaleCommand(options = {}) {
   const resolved = resolvePlatformBinary();
   const useDirect = Boolean(resolved && resolved.source !== 'shim');
+  const baseEnv = options.env ? { ...process.env, ...options.env } : process.env;
   const customExtraDirs = tokscaleExtraDirsEnv(
     options.customScanPaths,
-    process.env.TOKSCALE_EXTRA_DIRS,
+    baseEnv.TOKSCALE_EXTRA_DIRS,
     { platform: options.platform || process.platform, home: options.homeDir }
   );
   const extraDirsEnv = customExtraDirs
-    ? { ...process.env, TOKSCALE_EXTRA_DIRS: customExtraDirs }
-    : process.env;
+    ? { ...baseEnv, TOKSCALE_EXTRA_DIRS: customExtraDirs }
+    : baseEnv;
   const env = tokscaleEnvWithBlanksDropped(extraDirsEnv, options.platform || process.platform);
   const command = useDirect
     ? { bin: resolved.path, prefixArgs: [], env }
@@ -560,10 +572,17 @@ function runTokscale({
   homeDir,
   workspaces = true,
   offlinePricing = true,
-  listRunningWslDistros: listDistros
+  listRunningWslDistros: listDistros,
+  // The WSL OpenCode supplement walks \\wsl$ synchronously, so a wedged 9P
+  // share freezes whoever calls it. Host ticks on a background-WSL host pass
+  // false and let the dedicated WSL scan child own that read.
+  wslOpenCodeSupplement = true,
+  // Extra environment for the spawned tokscale, e.g. a separate
+  // TOKSCALE_CONFIG_DIR for WSL --home scans.
+  env: envOverride
 }) {
   throwIfAborted(signal);
-  const command = tokscaleCommand({ customScanPaths, homeDir });
+  const command = tokscaleCommand({ customScanPaths, homeDir, env: envOverride });
   const requested = tokscaleClientFilter(clients);
   if (!requested) return Promise.resolve({ entries: [] });
   const clientFilter = applyKnownCapabilityFilter(requested, command.identity);
@@ -644,7 +663,7 @@ function runTokscale({
     ))
   ), signal)
     .then(withLocalAntigravity)
-    .then((result) => mergeOpenCodeEntries(result, supplementOptions));
+    .then((result) => (wslOpenCodeSupplement ? mergeOpenCodeEntries(result, supplementOptions) : result));
 }
 
 function runTokscaleGraph({ clients, commandTimeoutMs, signal, terminationOptions, onTerminationUnconfirmed, customScanPaths, homeDir }) {
@@ -687,6 +706,63 @@ const localTodayKey = localDayKey;
 function collectionDate(now) {
   const value = typeof now === 'function' ? now() : now;
   return value == null ? new Date() : new Date(value);
+}
+
+// One WSL usage scan in a child process. The parent keeps its event loop and
+// hard-kills the child when the scan stops making progress, so a hung 9P read
+// can never freeze the collector's tick loop again.
+function runWslScanInChild(options = {}, timeoutMs = WSL_SCAN_TIMEOUT_MS, signal = null) {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env };
+    // Under Electron, fork() runs the app's own binary; this makes it plain
+    // Node (same contract as watcherHost and the tokscale fallback).
+    if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = '1';
+    const child = fork(WSL_SCAN_WORKER_PATH, [], {
+      env,
+      execArgv: [],
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      windowsHide: true
+    });
+    // The worker's stderr is the only place a load-time failure shows up (the
+    // app's own stdout/stderr is not captured), so keep a bounded copy in the
+    // WSL diagnostic log.
+    child.stderr?.on('data', (chunk) => {
+      appendWslDiag(`worker stderr: ${String(chunk).trim().slice(0, 400)}`, {});
+    });
+    let settled = false;
+    const onAbort = () => finish(new Error('WSL scan aborted'));
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      // The child owns nothing the parent needs to flush; the kill is the
+      // release barrier for a hung 9P syscall.
+      try { child.kill('SIGKILL'); } catch (_) { /* already gone */ }
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const timer = setTimeout(() => {
+      finish(new Error(`WSL scan did not finish within ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+    timer.unref?.();
+    if (signal) {
+      if (signal.aborted) {
+        finish(new Error('WSL scan aborted'));
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    child.once('message', (message) => {
+      if (message?.ok) finish(null, { bundle: message.bundle, detected: message.detected || [] });
+      else finish(new Error(message?.error || 'WSL scan failed'));
+    });
+    child.once('error', (error) => finish(error));
+    child.once('exit', (code) => finish(new Error(`WSL scan worker exited (${code})`)));
+    child.send(options, (error) => {
+      if (error) finish(error);
+    });
+  });
 }
 
 // Stamp each posted snapshot with the UTC instant its today/month windows end
@@ -945,13 +1021,19 @@ async function collectUsageOnce(options) {
     terminationOptions: options.subprocessTerminationOptions,
     onTerminationUnconfirmed: () => reportTerminationUnconfirmed('tokscale-scan'),
     offlinePricing: options.offlinePricing,
-    listRunningWslDistros: options.listRunningWslDistros
+    listRunningWslDistros: options.listRunningWslDistros,
+    wslOpenCodeSupplement: !options.skipWslScan
   }));
   const runTokscaleFn = async (input) => {
     const json = await runTokscaleScan(input);
     applyTokscaleSessionMetadata(json, { resolveProjects: projectsEnabled });
     return json;
   };
+  // WSL --home scans write \\wsl$ paths into tokscale's source cache. Keep that
+  // cache separate from the host's so a stalled 9P share cannot block host scans.
+  const wslRunTokscaleFn = options.runTokscale
+    ? runTokscaleFn
+    : (input) => runTokscaleFn({ ...input, env: { TOKSCALE_CONFIG_DIR: wslTokscaleConfigDir(process.env) } });
   const runGraphFn = options.runGraph || ((input) => runTokscaleGraph({
     ...input,
     customScanPaths: options.customScanPaths,
@@ -1178,11 +1260,13 @@ async function collectUsageOnce(options) {
   // that only exists inside WSL still reports as active.
   //
   // WSL refresh modes:
-  // 1. wslAnchor (anchored ticks): reuse the frozen snapshot. The architecture
+  // 1. skipWslScan (background-WSL hosts): the lane outside this function owns
+  //    the 9P walk; the tick only merges the snapshot it last published.
+  // 2. wslAnchor (anchored ticks): reuse the frozen snapshot. The architecture
   //    contract refreshes WSL only on full ticks; watch/interval ticks must not
   //    walk the 9P home.
-  // 2. !anchorUsed (full scan): scan WSL as part of the complete rescan.
-  // 3. refreshWsl: explicit refresh for tests/agent paths, not the normal loop.
+  // 3. !anchorUsed (full scan): scan WSL as part of the complete rescan.
+  // 4. refreshWsl: explicit refresh for tests/agent paths, not the normal loop.
   const windowsPeriods = { today, month, allTime };
   let wslBundle = emptyWslBundle();
   let wslDetected = [];
@@ -1191,7 +1275,10 @@ async function collectUsageOnce(options) {
       `branch refreshWsl=${Boolean(options.refreshWsl)} hasAnchor=${Boolean(options.wslAnchor)} anchorUsed=${anchorUsed}`,
       {}
     );
-    if (options.refreshWsl) {
+    if (options.skipWslScan) {
+      wslBundle = options.wslAnchor || emptyWslBundle();
+      wslDetected = options.wslStatus?.detected || [];
+    } else if (options.refreshWsl) {
       const wslResult = await collectWsl({
         clients: normalizedClients,
         trackedClients: normalizedClients,
@@ -1201,7 +1288,7 @@ async function collectUsageOnce(options) {
         fallbackDayKey: options.wslAnchorDateKey || '',
         currentDayKey: localTodayKey(collectedAt),
         signal: options.signal,
-        runTokscale: runTokscaleFn,
+        runTokscale: wslRunTokscaleFn,
         logger: options.logger,
         decoratePeriods: (periods, home) => applySessionMetadata(periods, home, { scopedHome: true, resolveProjects: projectsEnabled })
       });
@@ -1219,7 +1306,7 @@ async function collectUsageOnce(options) {
         fallbackDayKey: options.wslAnchorDateKey || '',
         currentDayKey: localTodayKey(collectedAt),
         signal: options.signal,
-        runTokscale: runTokscaleFn,
+        runTokscale: wslRunTokscaleFn,
         logger: options.logger,
         decoratePeriods: (periods, home) => applySessionMetadata(periods, home, { scopedHome: true, resolveProjects: projectsEnabled })
       });
@@ -2411,6 +2498,17 @@ function collectorAnchorTrust(saved, options = {}) {
 // valid, so a long-running session periodically rescans month/allTime
 // and picks up any changes that the delta-derivation might miss.
 const FULL_SCAN_INTERVAL_MS = 60 * 60 * 1000;
+// A WSL --home scan takes minutes on 9P. Holding the single-flight tick for it
+// made every refresh wait for the walk and delayed all host data behind it, so
+// hosts that opt in run WSL on its own lane and merge the last published
+// snapshot. This is the quiet gap between the end of one walk and the next.
+const WSL_BACKGROUND_INTERVAL_MS = 15 * 60 * 1000;
+// A wedged \\wsl$ 9P share blocks a synchronous read forever — not for the
+// command timeout, because no subprocess is involved. The scan therefore runs
+// in its own process so the parent can kill it; this ceiling is above the three
+// 300s WSL window timeouts plus metadata decoration.
+const WSL_SCAN_WORKER_PATH = require.resolve('./wslScanWorker');
+const WSL_SCAN_TIMEOUT_MS = 18 * 60 * 1000;
 const SESSION_IDENTITY_VERSION = 2;
 
 // Ceiling on how long an unbroken run of watch events may keep deferring the
@@ -2640,6 +2738,7 @@ function startCollector(options) {
     clients, allTimeSince, commandTimeoutMs, deviceId, agentVersion, agentRuntime,
     historyIntervalMs = 15 * 60 * 1000, historyEnabled = true, watchEnabled,
     watchTriggersCollection = true, intervalRequiresActivity = false,
+    wslBackgroundRefresh = false,
     onUpdate, onPreview, onError, onDiagnosticEvent, logger
   } = options;
   // Normalized once, at the edge. These arrive straight from CLI flags and env
@@ -2679,6 +2778,40 @@ function startCollector(options) {
     : normalizeOsInfo(options.osInfo);
   const log = logger || (() => {});
   const normalizedClients = normalizeClientsCsv(clients);
+  // The background WSL lane cannot reuse collectUsageOnce's per-tick wrapper,
+  // so it gets the same injections here. Tests inject collectWslUsage/
+  // probeWslState the same way they do for a full tick.
+  const probeWslStateFn = options.probeWslState || probeWslStateImpl;
+  const projectsEnabled = options.projectsEnabled !== false;
+  const reportWslTerminationUnconfirmed = () => {
+    try {
+      onDiagnosticEvent?.({
+        subsystem: 'collector',
+        code: 'subprocess-termination-unconfirmed',
+        operation: 'tokscale-scan'
+      });
+    } catch (_) {
+      // Diagnostics observers must never affect collection or cancellation.
+    }
+  };
+  const runWslTokscaleBase = options.runTokscale || ((input) => runTokscale({
+    ...input,
+    workspaces: projectsEnabled,
+    customScanPaths: options.customScanPaths,
+    homeDir: options.homeDir,
+    terminationOptions: options.subprocessTerminationOptions,
+    onTerminationUnconfirmed: reportWslTerminationUnconfirmed,
+    offlinePricing: options.offlinePricing,
+    listRunningWslDistros: options.listRunningWslDistros
+  }));
+  const runWslTokscaleScan = async (input) => {
+    const json = await runWslTokscaleBase({
+      ...input,
+      env: { TOKSCALE_CONFIG_DIR: wslTokscaleConfigDir(process.env) }
+    });
+    applyTokscaleSessionMetadata(json, { resolveProjects: projectsEnabled });
+    return json;
+  };
   const sourceOptions = {
     customScanPaths: options.customScanPaths,
     env: options.env || options.sessionMetadataDeps?.env,
@@ -2724,6 +2857,12 @@ function startCollector(options) {
   let anchor = null;
   let wslAnchor = null;
   let wslStatusAnchor = null;
+  // Local day the frozen WSL snapshot describes. In background mode a tick can
+  // carry a host anchor for one day and a WSL snapshot for another, so WSL
+  // validity is tracked independently of anchor.dateKey.
+  let wslAnchorDateKey = null;
+  let wslBackgroundTimer = null;
+  let wslBackgroundInFlight = false;
   // The last-activity days a history refresh produced, carried across the ticks
   // that skip history. Read back out of the record this collector just published
   // rather than kept as a second copy, so the two cannot drift; a restart simply
@@ -2879,6 +3018,9 @@ function startCollector(options) {
         // re-merge the old WSL totals before the first full tick clears them.
         wslAnchor = options.wslScanEnabled !== false ? (saved.wslBundle || null) : null;
         wslStatusAnchor = options.wslScanEnabled !== false ? (saved.wslStatus || null) : null;
+        // The bundle was captured with the anchor below, so it describes that
+        // local day unless a background scan has since replaced it.
+        wslAnchorDateKey = wslAnchor ? saved.dateKey || null : null;
         // An untrustworthy capture time leaves lastFullScanAt at 0, which forces
         // a full scan on the first interval tick (see loop()). A pricing change
         // takes the same path on purpose: the baseline is kept for display, but
@@ -2965,6 +3107,7 @@ function startCollector(options) {
       anchor = null;
       wslAnchor = null;
       wslStatusAnchor = null;
+      wslAnchorDateKey = null;
       liveDailyHistoryDays = {};
       lastFullScanAt = 0;
       lastHistoryAt = 0;
@@ -2992,6 +3135,21 @@ function startCollector(options) {
     const targetAnchorReady = canTargetTodayPartitions(anchor, requestedTargetClients);
     const anchored = Boolean(tickOptions.todayOnly && anchor && anchor.dateKey === todayKey);
     const refreshWsl = Boolean(tickOptions.refreshWsl);
+    // Background-WSL mode keeps the 9P walk off the single-flight tick: the
+    // tick merges the latest published snapshot, and the lane outside this
+    // function owns refreshing it. A snapshot that crossed local midnight
+    // cannot supply today; month/allTime stay usable inside their boundaries.
+    const wslSnapshot = (() => {
+      if (!(anchored || wslBackgroundRefresh) || !wslAnchor) return null;
+      if (wslAnchorDateKey === todayKey) return wslAnchor;
+      return {
+        today: emptyPeriod(),
+        month: String(wslAnchorDateKey || '').slice(0, 7) === todayKey.slice(0, 7)
+          ? wslAnchor.month
+          : emptyPeriod(),
+        allTime: wslAnchor.allTime
+      };
+    })();
     const hadPreviousFailure = tickHadFailure;
     lastTickAttemptAt = tickStartedAt;
     lastTickReasonCode = tickReasonCode(reason);
@@ -3049,14 +3207,17 @@ function startCollector(options) {
         targetClients: anchored && targetAnchorReady ? requestedTargetClients : [],
         sessionMetadataFallback,
         todayOnlyAnchor: anchored ? anchor : null,
-        wslAnchor: anchored ? wslAnchor : null,
-        wslAnchorDateKey: anchor?.dateKey || null,
+        wslAnchor: wslSnapshot,
+        wslAnchorDateKey: wslAnchorDateKey || anchor?.dateKey || null,
         // A full scan passes no wslAnchor (it must rescan), but a timed-out
         // window should still fall back to the last complete WSL snapshot.
         previousWslBundle: wslAnchor,
-        wslStatus: anchored ? wslStatusAnchor : null,
+        wslStatus: wslSnapshot ? wslStatusAnchor : null,
         lastActivityDays: activityDaysAnchor,
-        refreshWsl: anchored ? refreshWsl : false,
+        // The background lane owns WSL in that mode; a tick must not start a
+        // second multi-minute walk behind it.
+        refreshWsl: anchored && !wslBackgroundRefresh ? refreshWsl : false,
+        skipWslScan: wslBackgroundRefresh,
         onAnchorComputed: (x) => { captured = x; },
         onProgress: (partial) => {
           if (catpawSourcesFingerprint(normalizedClients, sourceOptions) !== tickSourceRevision) catpawSourceChangeObserved = true;
@@ -3165,8 +3326,14 @@ function startCollector(options) {
           ...(captured.nativeSessions ? { nativeSessions: captured.nativeSessions } : {}),
           ...(captured.nativeProjects ? { nativeProjects: captured.nativeProjects } : {})
         };
-        wslAnchor = captured.wslBundle;
-        wslStatusAnchor = captured.wslStatus || null;
+        // Background mode never scans WSL in a tick, so captured.wslBundle is
+        // just the snapshot it passed in (or empty on a cold start). Writing it
+        // back would clobber a background result that landed mid-tick.
+        if (!wslBackgroundRefresh) {
+          wslAnchor = captured.wslBundle;
+          wslStatusAnchor = captured.wslStatus || null;
+          wslAnchorDateKey = todayKey;
+        }
         lastFullScanAt = Date.now();
         persistAnchor(tickPricingRevision, tickSourceRevision);
       } else if (anchored && captured) {
@@ -3233,9 +3400,10 @@ function startCollector(options) {
         anchor.todayT3Titles = captured.t3Titles;
         if (captured.nativeSessions) anchor.nativeSessions = captured.nativeSessions;
         if (captured.nativeProjects) anchor.nativeProjects = captured.nativeProjects;
-        if (refreshWsl) {
+        if (refreshWsl && !wslBackgroundRefresh) {
           wslAnchor = captured.wslBundle;
           wslStatusAnchor = captured.wslStatus || null;
+          wslAnchorDateKey = todayKey;
         }
         if (titlesChanged || projectsChanged || sourcesChanged || identitiesUpgraded) persistAnchor(tickPricingRevision, tickSourceRevision);
       }
@@ -3747,6 +3915,92 @@ function startCollector(options) {
     });
   }
 
+  // Background WSL lane (opt-in, Windows). The 9P walk takes minutes and used
+  // to sit inside the single-flight host tick, so every publish and every
+  // manual refresh waited for it. Here it runs beside the tick: the tick merges
+  // the last published snapshot, and a finished walk nudges one cheap anchored
+  // tick so the new contribution appears without a full rescan.
+  function wslBackgroundSupported() {
+    return wslBackgroundRefresh
+      && options.wslScanEnabled !== false
+      && (options.platform || process.platform) === 'win32'
+      && Boolean(normalizedClients);
+  }
+
+  async function refreshWslInBackground(trigger) {
+    if (stopped || !wslBackgroundSupported() || wslBackgroundInFlight) return false;
+    wslBackgroundInFlight = true;
+    const collectedAt = collectionDate(options.now);
+    const dayKey = localTodayKey(collectedAt);
+    try {
+      const probe = probeWslStateFn({ platform: options.platform || process.platform });
+      appendWslDiag(`background scan trigger=${trigger} probe=${probe}`, {});
+      if (probe !== 'ok') {
+        // A stopped distro has not lost its usage; keep the last good snapshot
+        // and only update the panel's readiness state.
+        wslStatusAnchor = { state: probe, detected: [], withData: [] };
+        return false;
+      }
+      const scanOptions = {
+        clients: normalizedClients,
+        trackedClients: normalizedClients,
+        allTimeSince,
+        commandTimeoutMs,
+        fallbackBundle: wslAnchor,
+        fallbackDayKey: wslAnchorDateKey || '',
+        currentDayKey: dayKey,
+        homeDir: options.homeDir,
+        customScanPaths: options.customScanPaths,
+        projectsEnabled,
+        offlinePricing: options.offlinePricing,
+        platform: options.platform || process.platform
+      };
+      // Injected scans keep the in-process path tests rely on; production work
+      // forks so a hung 9P read can be killed instead of wedging this thread.
+      const result = typeof options.collectWslUsage === 'function'
+        ? await options.collectWslUsage({
+          ...scanOptions,
+          signal: runtimeSignal,
+          runTokscale: runWslTokscaleScan,
+          logger: log,
+          decoratePeriods: (periods, home) => applySessionMetadata(periods, home, { scopedHome: true, resolveProjects: projectsEnabled })
+        })
+        : await runWslScanInChild(scanOptions, WSL_SCAN_TIMEOUT_MS, runtimeSignal);
+      if (stopped) return false;
+      wslAnchor = result.bundle;
+      wslAnchorDateKey = dayKey;
+      const withData = Object.keys(result.bundle.allTime.clients || {});
+      wslStatusAnchor = {
+        state: withData.length > 0 ? 'active' : 'no-data',
+        detected: result.detected,
+        withData
+      };
+      // Only persist against an anchor for this same local day: otherwise the
+      // saved dateKey would describe the host periods, not the WSL bundle.
+      if (anchor && anchor.dateKey === dayKey) {
+        persistAnchor(pricingFingerprint(options), catpawSourcesFingerprint(normalizedClients, sourceOptions));
+      }
+      if (anchor && anchor.dateKey === dayKey) void runTick('wsl-background', { todayOnly: true });
+      return true;
+    } catch (error) {
+      if (!stopped) log(`background WSL usage scan failed: ${error.message}`);
+      return false;
+    } finally {
+      wslBackgroundInFlight = false;
+    }
+  }
+
+  function scheduleWslBackground(delayMs) {
+    if (stopped || !wslBackgroundSupported()) return;
+    if (wslBackgroundTimer) clearTimeout(wslBackgroundTimer);
+    wslBackgroundTimer = setTimeout(() => {
+      wslBackgroundTimer = null;
+      void refreshWslInBackground('scheduled').finally(() => {
+        if (!stopped) scheduleWslBackground(WSL_BACKGROUND_INTERVAL_MS);
+      });
+    }, delayMs);
+  }
+
   function pollSessionActivity() {
     const providers = sessionActivityProvidersFor(trackedClients);
     if (stopped || !providers.length) return true;
@@ -3788,6 +4042,7 @@ function startCollector(options) {
     codexLocalSource?.stop();
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     if (intervalTimer) { clearTimeout(intervalTimer); intervalTimer = null; }
+    if (wslBackgroundTimer) { clearTimeout(wslBackgroundTimer); wslBackgroundTimer = null; }
     activityScheduler?.stop();
     clearRolloverHistoryRetry();
     sourceSyncQueue.stop();
@@ -3848,6 +4103,10 @@ function startCollector(options) {
 
   setupWatchers();
   loop();
+  // Start the lane immediately: the first host tick publishes host data within
+  // seconds, and the first WSL snapshot lands minutes later instead of holding
+  // that tick for the whole walk.
+  if (wslBackgroundSupported()) scheduleWslBackground(0);
   if (options.sessionActivityPolling !== false && sessionActivityProvidersFor(trackedClients).length) {
     activityScheduler = createSessionActivityScheduler({
       refresh: pollSessionActivity,
@@ -3915,6 +4174,9 @@ module.exports = {
   projectPathFromJsonl,
   collectHistoryOnce,
   collectUsageOnce,
+  // Used by the WSL scan child so its tokscale windows resolve identically to
+  // the in-process wrapper's.
+  runTokscale,
   clientActivityDaysFromHistory,
   clientDataDirPresence,
   clientDiagnosticRoots,
@@ -3963,6 +4225,7 @@ module.exports = {
   spawnTokscaleHelp,
   startCollector,
   tokscaleCommand,
+  wslTokscaleConfigDir,
   tokscaleClientFilter,
   tokscaleEnvWithBlanksDropped,
   TOKSCALE_CLIENT_ALIASES,

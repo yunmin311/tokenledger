@@ -71,7 +71,7 @@ The collector owns one `selfSyncThrottle.js` instance shared by provider self-sy
 
 ### WSL
 
-`src/shared/wslUsage.js` scans only running distros, serially, after checking the Windows WSL registry key; never start a stopped distro or invoke the install-prompt stub on a machine without WSL. Merge before deriving client status. WSL refreshes only on full ticks and remains frozen in `wslAnchor` between them, preserving exact native deltas; host watching does not extend into WSL.
+`src/shared/wslUsage.js` scans only running distros, serially, after checking the Windows WSL registry key; never start a stopped distro or invoke the install-prompt stub on a machine without WSL. Merge before deriving client status. A WSL `--home` walk takes minutes on 9P, so the widget opts into a background lane (`wslBackgroundRefresh`): the single-flight host tick only merges the last published snapshot, while the lane walks WSL beside it and nudges one anchored tick when a scan lands. The snapshot is day-scoped — today is dropped once local midnight passes, month once the month does — so a background result cannot leak yesterday's today into a new day. WSL scans run in a killable child process (`wslScanWorker.js`) with their own `TOKSCALE_CONFIG_DIR`: tokscale records `\\wsl$` paths in its source-message-cache, and if those land in the host cache every later host claude/codex scan revalidates them and blocks whenever the 9P share stalls. Headless agents keep the original contract (WSL refreshes only on full ticks and remains frozen in `wslAnchor` between them), preserving exact native deltas; host watching does not extend into WSL, and host ticks on a background lane disable the synchronous WSL OpenCode supplement.
 
 ### Subprocess lifecycle
 

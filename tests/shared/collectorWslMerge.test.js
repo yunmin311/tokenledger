@@ -201,6 +201,48 @@ test('wslStatus is not-installed when WSL is absent (still a non-null panel stat
   assert.deepEqual(summary.wslStatus, { state: 'not-installed', detected: [], withData: [] });
 });
 
+test('background-WSL tick merges the frozen snapshot without walking 9P', async () => {
+  let wslCalls = 0;
+  let probes = 0;
+  const summary = await collectUsageOnce({
+    clients: 'claude,gemini',
+    allTimeSince: '2025-01-01',
+    commandTimeoutMs: 1000,
+    deviceId: 'dev1',
+    limitsEnabled: false,
+    platform: 'win32',
+    skipWslScan: true,
+    wslAnchor: bundleWith(9),
+    wslStatus: { state: 'active', detected: ['gemini'], withData: ['gemini'] },
+    runTokscale: windowsTokscale,
+    collectWslUsage: async () => { wslCalls += 1; return { bundle: bundleWith(0), detected: [] }; },
+    probeWslState: () => { probes += 1; return 'ok'; }
+  });
+  assert.equal(wslCalls, 0, 'a tick must not walk WSL when the background lane owns it');
+  assert.equal(probes, 0, 'a frozen snapshot also freezes the readiness probe');
+  assert.equal(summary.today.clients.gemini, 9, 'the published WSL contribution still merges');
+  assert.deepEqual(summary.wslStatus, { state: 'active', detected: ['gemini'], withData: ['gemini'] });
+});
+
+test('background-WSL tick before the first snapshot contributes nothing yet', async () => {
+  let wslCalls = 0;
+  const summary = await collectUsageOnce({
+    clients: 'claude,gemini',
+    allTimeSince: '2025-01-01',
+    commandTimeoutMs: 1000,
+    deviceId: 'dev1',
+    limitsEnabled: false,
+    platform: 'win32',
+    skipWslScan: true,
+    runTokscale: windowsTokscale,
+    collectWslUsage: async () => { wslCalls += 1; return { bundle: bundleWith(9), detected: ['gemini'] }; },
+    probeWslState: () => 'ok'
+  });
+  assert.equal(wslCalls, 0);
+  assert.equal(summary.today.totalTokens, 20, 'host data publishes immediately, WSL follows');
+  assert.deepEqual(summary.wslStatus, { state: 'no-data', detected: [], withData: [] });
+});
+
 test('watch tick preserves wslStatus.detected from the frozen anchor', async () => {
   const summary = await collectUsageOnce({
     clients: 'claude,gemini',

@@ -127,6 +127,10 @@ function usageConfigFromSettings(settings = {}, context = {}) {
     intervalRequiresActivity: Boolean(context.intervalRequiresActivity),
     watchDebounceMs: Number(context.watchDebounceMs || 1500),
     wslScanEnabled: settings.wslScanEnabled !== false,
+    // The widget opts in: a 9P WSL walk must not sit inside its single-flight
+    // tick. Headless agents keep the original in-tick behavior unless they pass
+    // the flag themselves.
+    wslBackgroundRefresh: context.wslBackgroundRefresh === true,
     onError: context.onError,
     logger: context.logger
   };
