@@ -17,6 +17,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { normalizeClientName } = require('../../usage');
+const { normalizeAntigravityModelId } = require('../../history');
 
 const CLIENT = 'antigravity';
 const PROVIDER = 'google';
@@ -34,18 +35,7 @@ function usagePath(home = os.homedir()) {
 // actually used, so resolve those rows before they reach the anchor instead of
 // leaving an unclassified model row that cannot be fixed in the archive later.
 const TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
-const UNKNOWN_MODEL_FALLBACK = 'gemini 4 neon (high)';
-const MODEL_SLUG_DISPLAY = {
-  'claude-opus-5-5-medium': 'Claude Opus 5.5 (Medium)',
-  'claude-opus-5-5-high': 'Claude Opus 5.5 (High)',
-  'gemini-4-hydrogen-low': 'Gemini 4 Hydrogen (Low)',
-  'gemini-4-hydrogen-medium': 'Gemini 4 Hydrogen (Medium)',
-  'gemini-4-hydrogen-high': 'Gemini 4 Hydrogen (High)',
-  'gemini-4-hydrogen-xhigh': 'Gemini 4 Hydrogen (XHigh)',
-  'gemini-4-argon-medium': 'Gemini 4 Argon (Medium)',
-  'gemini-4-neon-medium': 'Gemini 4 Neon (Medium)',
-  'gemini-4-neon-high': 'Gemini 4 Neon (High)'
-};
+const UNKNOWN_MODEL_FALLBACK = 'gemini-4-neon';
 const transcriptModelCache = new Map();
 
 function transcriptPath(home, sessionId) {
@@ -53,10 +43,13 @@ function transcriptPath(home, sessionId) {
     '.system_generated', 'logs', 'transcript.jsonl');
 }
 
+// Same canonical id the shared graph/archive normalizer assigns: reasoning
+// effort (parenthesized or slug-suffixed) folds onto one model id, so a new
+// model name needs no hand-maintained display table.
 function normalizeModelName(value) {
   const cleaned = String(value || '').trim();
   if (!cleaned) return '';
-  return String(MODEL_SLUG_DISPLAY[cleaned] || cleaned).toLowerCase();
+  return normalizeAntigravityModelId(cleaned);
 }
 
 function modelFromTranscript(home, sessionId) {
@@ -233,7 +226,8 @@ function entriesForWindow(rows, { from, to, projectIdentity }) {
   const buckets = new Map();
   for (const row of rows) {
     if (row.at < from || row.at >= to) continue;
-    const key = `${row.sessionId}\u0000${row.model.toLowerCase()}`;
+    const model = normalizeModelName(row.model) || 'unknown';
+    const key = `${row.sessionId}\u0000${model}`;
     let bucket = buckets.get(key);
     if (!bucket) {
       const identity = row.project && typeof projectIdentity === 'function'
@@ -241,7 +235,7 @@ function entriesForWindow(rows, { from, to, projectIdentity }) {
       bucket = {
         client: CLIENT,
         provider: PROVIDER,
-        model: row.model.toLowerCase(),
+        model,
         ...(row.sessionId ? { sessionId: row.sessionId } : {}),
         ...(identity?.projectId ? { projectId: identity.projectId } : {}),
         ...(identity?.projectLabel ? { projectLabel: identity.projectLabel } : {}),

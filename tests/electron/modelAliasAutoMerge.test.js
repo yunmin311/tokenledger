@@ -160,6 +160,22 @@ test('a history projection is opt-in the same way', () => {
   );
 });
 
+test('an alias written for a pre-fold Antigravity spelling applies to its canonical id', () => {
+  const stats = {
+    periods: {
+      allTime: { models: { 'gemini-4-hydrogen': 10, 'gemini-4-hydrogen-tiered': 5, 'gemini-helium': 3 } }
+    }
+  };
+  const projected = projectModelAliasStats(stats, {
+    'gemini-4-hydrogen-tiered-high': 'gemini-4-hydrogen',
+    'gemini-helium-medium': 'gemini-helium'
+  });
+  assert.deepEqual(projected.periods.allTime.models, {
+    'gemini-4-hydrogen': 15,
+    'gemini-helium': 3
+  });
+});
+
 test('strip-prefix grouping also shortens a name that stands alone', () => {
   const models = ['commandcode/deepseek-v4.1-flash', 'gpt-5.6-sol', 'anthropic/claude-opus-5', 'claude-opus-5'];
   // 'duplicates' leaves the lone qualified name alone; 'prefix' is the same pass

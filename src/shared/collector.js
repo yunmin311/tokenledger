@@ -2470,6 +2470,10 @@ function collectorAnchorTrust(saved, options = {}) {
   // Old Cursor anchors preserve `default` in their broad-period model maps;
   // applying a new `cursor-auto` Today delta to them would split one mode.
   if (normalizeClientsCsv(clients).split(',').includes('cursor') && saved.cursorAutoModelVersion !== 1) return null;
+  // Anchors written before Antigravity model ids folded reasoning-effort
+  // suffixes still key their periods by "gemini 4 neon (high)"; a Today delta
+  // under the canonical id cannot subtract that baseline, so discard it once.
+  if (normalizeClientsCsv(clients).split(',').includes('antigravity') && saved.antigravityModelVersion !== 1) return null;
   const key = anchorConfigKey(clients, allTimeSince, projectsEnabled, qoderCnDbPath, qoderCnProjectsDir, customScanPaths, options);
   if (saved.configKey) {
     // Anchors written since the split: token identity only. A price revision is
@@ -3039,6 +3043,7 @@ function startCollector(options) {
         dateKey: anchor.dateKey,
         sessionIdentityVersion: anchor.sessionIdentityVersion,
         cursorAutoModelVersion: 1,
+        antigravityModelVersion: 1,
         today: anchor.today,
         month: anchor.month,
         allTime: anchor.allTime,

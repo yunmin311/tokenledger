@@ -31,7 +31,33 @@ function normalizeTokscaleClientName(value) {
 // agent-spawned session, so the graph and the daily archive would otherwise
 // record a literal `unknown` row that no later scan can repair. Fold it onto a
 // real model here, where both the graph display and the archive normalize.
-const ANTIGRAVITY_UNKNOWN_MODEL = 'gemini 4 neon (high)';
+const ANTIGRAVITY_UNKNOWN_MODEL = 'gemini-4-neon';
+
+// Reasoning effort is a property of a model run, not a separate model:
+// Antigravity reports it inside the label ("gemini 4 neon (high)") and as a
+// slug suffix in its usage export ("gemini-4-hydrogen-tiered-high"). Folding
+// the suffix onto a canonical model id here keeps every effort level — and any
+// model added later — on one row without a hand-maintained name table. Only
+// real effort levels are listed: `-auto`/`-max` belong to other model names
+// (cursor-auto, qwen-max) and must survive untouched.
+const ANTIGRAVITY_EFFORT_SUFFIX = '(?:xhigh|extra[-_ ]?high|low|medium|high)';
+const ANTIGRAVITY_EFFORT_PAREN = new RegExp(`^(.*?)\\s*\\(\\s*${ANTIGRAVITY_EFFORT_SUFFIX}\\s*\\)\\s*$`, 'i');
+const ANTIGRAVITY_EFFORT_SLUG = new RegExp(`^(.*?)[-_ ]${ANTIGRAVITY_EFFORT_SUFFIX}$`, 'i');
+
+function normalizeAntigravityModelId(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  let base = raw;
+  const paren = raw.match(ANTIGRAVITY_EFFORT_PAREN);
+  if (paren && paren[1].trim()) {
+    base = paren[1];
+  } else {
+    const slug = raw.match(ANTIGRAVITY_EFFORT_SLUG);
+    if (slug && slug[1].trim()) base = slug[1];
+  }
+  const canonical = base.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return canonical || raw.toLowerCase();
+}
 
 function normalizeTokscaleModelNameForClient(value, client) {
   const normalizedClient = normalizeTokscaleClientName(client);
@@ -39,8 +65,9 @@ function normalizeTokscaleModelNameForClient(value, client) {
   if (normalizedClient === 'cursor' && /^(?:auto|default)$/i.test(model)) {
     return 'cursor-auto';
   }
-  if (normalizedClient === 'antigravity' && (!model || /^unknown$/i.test(model))) {
-    return ANTIGRAVITY_UNKNOWN_MODEL;
+  if (normalizedClient === 'antigravity') {
+    if (!model || /^unknown$/i.test(model)) return ANTIGRAVITY_UNKNOWN_MODEL;
+    return normalizeAntigravityModelId(model);
   }
   return model;
 }
@@ -634,6 +661,7 @@ function deviceHistoryRevision(devices) {
 
 module.exports = {
   hasDisjointReasoning, num, normalizeTokscaleClientName, normalizeTokscaleModelNameForClient,
+  normalizeAntigravityModelId,
   normalizeTokscaleModelComponentSummary, sumOutputTokens, sumTokens,
   parseGraphResult, computeIntensities, localDayKey, dayKeyAddDays,
   computeStreaks, monthlyRollup, normalizeHistory, mergeHistories,

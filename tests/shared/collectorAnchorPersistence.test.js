@@ -867,10 +867,27 @@ test('flat catalog project provenance requires a full scan instead of guessing p
     dateKey: '2026-08-08', today: {}, month: {}, allTime: {},
     configFingerprint: configFingerprint('antigravity', '2024-01-01'),
     fullScanAt: new Date(now.getTime() - 60000).toISOString(),
+    antigravityModelVersion: 1,
     catalogProjects: { 'antigravity:session': 'project-a' }
   };
   assert.equal(collectorAnchorTrust(anchor, options), null);
   assert.ok(collectorAnchorTrust({ ...anchor, catalogProjects: { today: { 'antigravity:session': 'project-a' }, month: {}, allTime: {} } }, options));
+});
+
+test('Antigravity anchors from before reasoning-effort folding require a full scan', () => {
+  const { collectorAnchorTrust, configFingerprint } = freshCollector();
+  const now = new Date(2026, 11, 24, 10, 0, 0);
+  const options = { clients: 'antigravity', allTimeSince: '2024-01-01', now };
+  const anchor = {
+    dateKey: '2026-12-24', today: {}, month: {}, allTime: {},
+    configFingerprint: configFingerprint('antigravity', '2024-01-01'),
+    fullScanAt: new Date(now.getTime() - 60_000).toISOString()
+  };
+  assert.equal(collectorAnchorTrust(anchor, options), null, 'legacy effort-split model keys must not be reused as a delta baseline');
+  assert.equal(
+    collectorAnchorTrust({ ...anchor, antigravityModelVersion: 1 }, options).capturedAtMs,
+    now.getTime() - 60_000
+  );
 });
 
 for (const scenario of ['cross-client', 'native', 'locked', 'partial', 'missing', 'empty', 'unsupported', 'corrupt']) test(`old persisted anchors retain identity migration through refresh and restart: ${scenario}`, async t => {

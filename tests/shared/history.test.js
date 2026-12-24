@@ -88,7 +88,34 @@ test('parseGraphResult folds antigravity unknown rows onto a real model', () => 
   ]));
   assert.equal(contributions[0].tokens, 3053);
   assert.equal(contributions[0].perModel.unknown, undefined);
-  assert.equal(contributions[0].perModel['gemini 4 neon (high)'].tokens, 3053);
+  assert.equal(contributions[0].perModel['gemini-4-neon'].tokens, 3053);
+});
+
+test('parseGraphResult folds antigravity reasoning-effort levels onto one model', () => {
+  const { contributions } = parseGraphResult({
+    contributions: [{
+      date: '2026-12-23',
+      clients: [
+        { client: 'antigravity', modelId: 'gemini 4 neon (high)', tokens: { input: 100 } },
+        { client: 'antigravity', modelId: 'gemini 4 neon (medium)', tokens: { input: 60 } },
+        { client: 'antigravity', modelId: 'gemini-4-hydrogen-tiered-high', tokens: { input: 30 } },
+        { client: 'antigravity', modelId: 'gemini carbon (high)', tokens: { input: 20 } },
+        { client: 'antigravity', modelId: 'gemini-helium-medium', tokens: { input: 10 } },
+        { client: 'antigravity', modelId: 'gemini-4-argon-trial', tokens: { input: 5 } },
+        { client: 'cursor', modelId: 'cursor-auto', tokens: { input: 7 } }
+      ]
+    }]
+  });
+  assert.deepEqual(Object.fromEntries(
+    Object.entries(contributions[0].perModel).map(([model, value]) => [model, value.tokens])
+  ), {
+    'gemini-4-neon': 160,
+    'gemini-4-hydrogen-tiered': 30,
+    'gemini-carbon': 20,
+    'gemini-helium': 10,
+    'gemini-4-argon-trial': 5,
+    'cursor-auto': 7
+  });
 });
 
 test('parseGraphResult folds client rows into perClient/perModel and derives day totals', () => {

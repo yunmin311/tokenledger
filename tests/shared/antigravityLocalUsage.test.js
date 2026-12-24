@@ -73,9 +73,9 @@ test('unknown antigravity rows resolve from the session transcript before captur
     { client: 'claude', sessionId: 'other', model: 'unknown', input: 40, output: 0 }
   ] };
   const normalized = normalizeAntigravityUnknownModels(result, { home });
-  assert.equal(normalized.entries[0].model, 'gemini 4 neon (medium)');
-  assert.equal(normalized.entries[1].model, 'gemini 4 hydrogen (low)');
-  assert.equal(normalized.entries[2].model, 'gemini 4 neon (high)');
+  assert.equal(normalized.entries[0].model, 'gemini-4-neon');
+  assert.equal(normalized.entries[1].model, 'gemini-4-hydrogen');
+  assert.equal(normalized.entries[2].model, 'gemini-4-neon');
   assert.equal(normalized.entries[3].model, 'unknown');
   assert.equal(normalized.entries[0].input, 10);
 });
@@ -90,7 +90,7 @@ test('groups the export per session and model so session rows survive', (t) => {
   assert.equal(entries.length, 2);
   const a = entries.find((entry) => entry.sessionId === 'session-a');
   assert.equal(a.client, 'antigravity');
-  assert.equal(a.model, 'gemini 4 hydrogen (low)');
+  assert.equal(a.model, 'gemini-4-hydrogen');
   assert.equal(a.input, 1500);
   assert.equal(a.output, 15);
   assert.equal(a.messageCount, 2);
@@ -204,4 +204,31 @@ test('a supplement never mutates the scan result', (t) => {
   assert.equal(scan.entries.length, 1);
   assert.equal(merged.entries.length, 2);
   assert.equal(merged.entries[1].client, 'antigravity');
+});
+
+test('export model names fold reasoning efforts and new model spellings without a name table', (t) => {
+  const home = fixture(t, [
+    record({ model: 'Gemini Carbon (High)', sessionId: 'carbon', input: 10 }),
+    record({ model: 'gemini-helium-medium', sessionId: 'helium', input: 20 }),
+    record({ model: 'gemini-4-hydrogen-tiered-high', sessionId: 'tiered', input: 30 }),
+    record({ model: 'gemini-4-argon-trial', sessionId: 'trial', input: 40 }),
+    record({ model: 'gemini 4 neon (low)', sessionId: 'neon', input: 50 })
+  ]);
+  const entries = antigravityEntries({ ...options, flags: ['--today'], home });
+  const bySession = Object.fromEntries(entries.map((entry) => [entry.sessionId, entry.model]));
+  assert.deepEqual(bySession, {
+    carbon: 'gemini-carbon',
+    helium: 'gemini-helium',
+    tiered: 'gemini-4-hydrogen-tiered',
+    trial: 'gemini-4-argon-trial',
+    neon: 'gemini-4-neon'
+  });
+});
+
+test('the unknown-model fallback uses the canonical effort-folded id', (t) => {
+  const home = fixture(t);
+  const normalized = normalizeAntigravityUnknownModels({
+    entries: [{ client: 'antigravity', sessionId: 'missing', model: 'unknown', input: 1 }]
+  }, { home });
+  assert.equal(normalized.entries[0].model, 'gemini-4-neon');
 });

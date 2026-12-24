@@ -6,7 +6,7 @@ const {
   inferModelAliases,
   createModelAliasResolver
 } = require('./renderer/modelAliases');
-const { historyRevision, num } = require('../shared/history');
+const { historyRevision, num, normalizeAntigravityModelId } = require('../shared/history');
 const { isGrokBotSession } = require('./renderer/sessionRows');
 
 const MODEL_MAP_FIELDS = [
@@ -343,8 +343,18 @@ function projectHistory(history, resolve, semantics) {
 // are outside the setting: an alias the user typed is always applied.
 function aliasPlan(modelIds, aliases, grouping) {
   const explicit = normalizeModelAliases(aliases);
+  // Antigravity model ids fold to one canonical id per model (reasoning effort
+  // and separators stripped) at ingestion. An alias the user wrote for a
+  // pre-fold spelling — "gemini-4-hydrogen-tiered-high" → "gemini-4-hydrogen" —
+  // must keep applying to the canonical id it became.
+  const foldedAliases = {};
+  for (const [source, target] of Object.entries(explicit)) {
+    if (source.includes('/')) continue;
+    const canonical = normalizeAntigravityModelId(source);
+    if (canonical && canonical !== source) foldedAliases[canonical] = target;
+  }
   const automatic = inferModelAliases(modelIds, grouping);
-  const resolve = createModelAliasResolver(explicit, modelIds, grouping);
+  const resolve = createModelAliasResolver({ ...foldedAliases, ...explicit }, modelIds, grouping);
   // Session/model maps repeat the same names throughout a projection. Discard
   // these results with the plan so every new snapshot/settings gets a fresh one.
   const resolved = new Map();
