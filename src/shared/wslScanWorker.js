@@ -44,6 +44,8 @@ process.once('message', async (options = {}) => {
       trackedClients: options.trackedClients || options.clients,
       allTimeSince: options.allTimeSince,
       commandTimeoutMs: options.commandTimeoutMs,
+      allTimeTimeoutMs: options.allTimeTimeoutMs,
+      minWindowTimeoutMs: options.minWindowTimeoutMs,
       fallbackBundle: options.fallbackBundle,
       fallbackDayKey: options.fallbackDayKey,
       currentDayKey: options.currentDayKey,
