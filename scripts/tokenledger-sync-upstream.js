@@ -382,7 +382,10 @@ async function main() {
       writeStatus({ state: 'failed', message });
       return 1;
     }
-    writeStatus({ state: 'checking', startedAt: new Date().toISOString(), message: '' });
+    writeStatus({
+      state: 'checking', startedAt: new Date().toISOString(),
+      message: '', files: [], detail: null
+    });
     const fetched = await fetchUpstream();
     if (!fetched.ok) {
       log(`upstream fetch failed: ${fetched.message}`);
@@ -399,7 +402,7 @@ async function main() {
           log('pending push to origin succeeded');
           writeStatus({
             state: 'up-to-date', upstreamVersion, behind: 0,
-            pendingPush: false, pushed: true, pushError: null, message: ''
+            pendingPush: false, pushed: true, pushError: null, message: '', files: [], detail: null
           });
         } else {
           log('pending push to origin failed again');
@@ -409,7 +412,7 @@ async function main() {
           });
         }
       } else {
-        writeStatus({ state: 'up-to-date', upstreamVersion, behind: 0, message: '' });
+        writeStatus({ state: 'up-to-date', upstreamVersion, behind: 0, message: '', files: [], detail: null });
       }
       log(`already up to date with upstream/main (v${upstreamVersion})`);
       return 0;
@@ -441,11 +444,12 @@ async function main() {
         if (conflicted.length === 0 || !conflicted.every(isGeneratedPath)) {
           git(['merge', '--abort']);
           log(`merge conflicts in: ${conflicted.join(', ') || 'unknown'}`);
+          const restarted = wasRunning ? await launchWidget() : false;
+          if (wasRunning) log(restarted ? 'restarted TokenLedger after aborted merge' : 'failed to restart TokenLedger after aborted merge');
           writeStatus({
             state: 'conflicts', upstreamVersion, behind, files: conflicted,
-            message: 'manual conflict resolution required'
+            message: 'manual conflict resolution required', restarted
           });
-          if (wasRunning) await launchWidget();
           return 2;
         }
         log(`auto-resolving generated-file conflicts: ${conflicted.join(', ')}`);
@@ -542,7 +546,9 @@ async function main() {
         pendingPush: !pushed,
         restarted,
         wasRunning,
-        message: ''
+        message: '',
+        files: [],
+        detail: null
       });
       log(`sync complete: upstream v${upstreamVersion} merged (${behind} commits), pushed=${pushed}, restarted=${restarted}`);
       return 0;
