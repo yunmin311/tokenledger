@@ -26,7 +26,7 @@ const limitWindowLabels = require('../../src/shared/limits/windowLabels');
 const limitWindowTextApi = require('../../src/shared/limits/windowText');
 const accountIdentityApi = require('../../src/electron/renderer/accountIdentity');
 const i18n = require('../../src/electron/renderer/i18n');
-const { createLimitWindowsView } = require('../../src/electron/renderer/limits/windowsView');
+const { createLimitWindowsView, detailTooltipNode } = require('../../src/electron/renderer/limits/windowsView');
 const { buildEdgeDockCells } = require('../../src/electron/renderer/edgeDock/presentation');
 const { parseStepfunUsage } = require('../../src/shared/providers/stepfun/limits');
 const { parseFactoryLegacyUsage, parseFactoryTokenRateLimits } = require('../../src/shared/providers/factory/limits');
@@ -148,10 +148,19 @@ function balancedCall(source, opening) {
 // back), and gets the real one for everything it does not name.
 function dockView(appearance = {}, overrides = {}) {
   const settings = { showLimitUsed: false, claudePrepaidBalanceEnabled: true, ...appearance };
+  // Everything a test draws counts as on screen; the view finds its row
+  // buttons through the document rather than keeping its own list of them.
+  const drawn = [];
   return createLimitWindowsView({
     document: {
-      createElement: (tagName) => new FakeElement(tagName),
-      createTextNode: (value) => ({ textContent: String(value), children: [] })
+      createElement: (tagName) => {
+        const element = new FakeElement(tagName);
+        drawn.push(element);
+        return element;
+      },
+      createTextNode: (value) => ({ textContent: String(value), children: [] }),
+      querySelectorAll: (selector) => drawn.filter((element) => !element.detached
+        && element.classNames.has(selector.replace(/^\./, '')))
     },
     t: (key, params) => i18n.translate('en', key, params),
     settings: () => settings,
@@ -209,6 +218,231 @@ function dockView(appearance = {}, overrides = {}) {
     ...overrides
   });
 }
+
+test('adding Spanish preserves the fixed English Limits wording', () => {
+  const { translate } = require('../../src/electron/renderer/i18n');
+  const t = (key, params) => translate('es', key, params);
+  const view = dockView({}, { t, currentLocale: () => 'es' });
+  const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+  for (const label of ['Session', 'Weekly', '5-hour', 'Monthly', 'Balance']) {
+    const row = view.limitWindowNode(label, { remainingPercent: 85, resetsAt }, '#fff');
+    assert.equal(row.find('limit-window-text').children[0].textContent, label);
+    assert.equal(row.find('limit-window-text').children[1].textContent, '85% left');
+    assert.match(row.find('limit-reset').textContent, /^Reset /);
+  }
+  assert.equal(view.limitStatusLabel('notConfigured'), 'Not signed in');
+  assert.match(view.limitProviderMeta({ status: 'ok', updatedAt: new Date().toISOString() }), /^Updated /);
+  assert.equal(view.codexAdditionalWindowLabel({ windowMinutes: 60 }), '1-hour');
+  assert.ok(view.codexResetCreditsNode({ availableCount: 2 }).text.includes('2 resets'));
+});
+
+test('a row refresh button is drawn only for a host that can refresh limits', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const at = new Date().toISOString();
+  const accounts = ['a', 'b'].map((id) => ({
+    provider: 'codex', accountKey: `key-${id}`, accountEmail: `${id}@example.com`, status: 'ok', updatedAt: at,
+    windows: [{ kind: 'weekly', label: 'Weekly', usedPercent: 40 }]
+  }));
+  // A surface whose bridge cannot refresh (the notch) draws no button.
+  assert.equal(dockView().renderLimitProviderGroup('codex', 'Codex', accounts, '#fff')
+    .find('limit-refresh-button'), null);
+
+  const refreshed = [];
+  let finish;
+  const view = dockView({}, { accountRefresh: {
+    available: (provider) => provider.provider === 'codex',
+    probes: () => [],
+    refresh: (provider) => {
+      refreshed.push(provider.accountKey);
+      return new Promise((resolve) => { finish = resolve; });
+    }
+  } });
+  const group = view.renderLimitProviderGroup('codex', 'Codex', accounts, '#fff');
+  const buttons = [...group.walk()].filter((node) => node.classNames.has('limit-refresh-button'));
+  // One per account row; the group header has no "Updated" line to sit on.
+  assert.equal(buttons.length, 2);
+  // Each is named after its own row, so a screen reader can tell them apart.
+  const names = buttons.map((button) => button.getAttribute('aria-label'));
+  assert.ok(names.every((name) => name.startsWith('Refresh ') && name.length > 'Refresh '.length));
+  assert.notEqual(names[0], names[1]);
+  assert.match(buttons[0].parent.text, /^Updated /);
+  // A press activates, so a repaint between press and release cannot swallow
+  // it; the press's own trailing click must not fire it a second time.
+  let prevented = false;
+  buttons[1].listeners.pointerdown({ button: 0, preventDefault() { prevented = true; } });
+  assert.ok(prevented);
+  buttons[1].listeners.click({ detail: 1 });
+  // A click answers at once, without the background delay.
+  assert.ok(buttons[1].classList.contains('is-refreshing'));
+  await new Promise(setImmediate);
+  assert.deepEqual(refreshed, ['key-b']);
+  // A second activation while it shows is ignored (here from the keyboard,
+  // whose synthesized click reports detail 0).
+  buttons[1].listeners.click({ detail: 0 });
+  await new Promise(setImmediate);
+  assert.deepEqual(refreshed, ['key-b']);
+
+  // The list repaints on a timer; a row still being refreshed keeps its spinner.
+  const repainted = view.renderLimitProviderSolo('codex', 'Codex', accounts[1], '#fff');
+  assert.ok(repainted.find('limit-refresh-button').classList.contains('is-refreshing'));
+  // A fast answer still shows long enough to be read, then stops on its own.
+  t.mock.timers.tick(100);
+  finish({ ok: true });
+  await new Promise(setImmediate);
+  assert.ok(buttons[1].classList.contains('is-refreshing'));
+  t.mock.timers.tick(700);
+  assert.equal(buttons[1].classList.contains('is-refreshing'), false);
+  assert.equal(buttons[1].getAttribute('aria-disabled'), 'false');
+});
+
+test('a retained refresh control uses its current account metadata', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const provider = { provider: 'codex', accountKey: 'stable', accountLabel: 'Before', status: 'ok', windows: [] };
+  let refreshed;
+  const view = dockView({}, { accountRefresh: {
+    available: () => true, probes: () => [],
+    refresh: async row => { refreshed = row; return { ok: true }; }
+  } });
+  const button = view.renderLimitProviderSolo('codex', 'Codex', provider, '#fff').find('limit-refresh-button');
+  const current = { ...provider, accountLabel: 'After' };
+  require('../../src/electron/renderer/domReconcile').data(button, current);
+  button.listeners.click({ detail: 0 });
+  await new Promise(setImmediate);
+  assert.equal(refreshed, current);
+});
+
+test('a row refresh that brings nothing back says why, then returns to normal', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const row = {
+    provider: 'kimi', accountKey: 'k', status: 'ok', updatedAt: new Date().toISOString(),
+    windows: [{ kind: 'weekly', label: 'Weekly', usedPercent: 40 }]
+  };
+  let answer = { ok: false, reason: 'cooldown', retryAt: '' };
+  const view = dockView({}, { accountRefresh: {
+    available: () => true, probes: () => [], refresh: async () => answer
+  } });
+  const head = view.renderLimitProviderSolo('kimi', 'Kimi', row, '#fff');
+  const button = head.find('limit-refresh-button');
+  const status = head.find('limit-refresh-status');
+  // A polite live region from the start, so the reason is announced when it lands.
+  assert.equal(status.getAttribute('role'), 'status');
+  assert.equal(status.textContent, '');
+
+  button.listeners.pointerdown({ button: 0, preventDefault() {} });
+  await new Promise(setImmediate);
+  // Still spinning out its minimum; the reason waits for the spinner.
+  assert.ok(button.classList.contains('is-refreshing'));
+  assert.equal(status.textContent, '');
+  t.mock.timers.tick(800);
+  assert.equal(button.classList.contains('is-refreshing'), false);
+  assert.ok(button.classList.contains('is-refresh-error'));
+  assert.ok(button.classList.contains('is-refresh-cooldown'));
+  assert.equal(status.textContent, 'Cooling down, try later');
+  // A repaint keeps saying it.
+  const repainted = view.renderLimitProviderSolo('kimi', 'Kimi', row, '#fff');
+  assert.equal(repainted.find('limit-refresh-status').textContent, 'Cooling down, try later');
+  // The hold counts from when the reason appeared, not from when the request
+  // settled under the spinner's minimum.
+  t.mock.timers.tick(3999);
+  assert.equal(status.textContent, 'Cooling down, try later');
+  t.mock.timers.tick(1);
+  assert.equal(button.classList.contains('is-refresh-error'), false);
+  assert.equal(status.textContent, '');
+
+  // A thrown request reads as a failure; a retry clears the last reason at once.
+  answer = Promise.reject(new Error('offline'));
+  answer.catch(() => {});
+  button.listeners.pointerdown({ button: 0, preventDefault() {} });
+  await new Promise(setImmediate);
+  t.mock.timers.tick(800);
+  assert.equal(status.textContent, 'Refresh failed');
+  assert.equal(button.classList.contains('is-refresh-cooldown'), false);
+  answer = { ok: true };
+  button.listeners.pointerdown({ button: 0, preventDefault() {} });
+  assert.equal(status.textContent, '');
+  await new Promise(setImmediate);
+  t.mock.timers.tick(800);
+  assert.equal(button.classList.contains('is-refresh-error'), false);
+
+  // A failure nobody saw (the dock replaced the card before it settled) is
+  // dropped rather than waiting for the next card to show it, possibly long
+  // after a newer refresh succeeded.
+  answer = { ok: false, reason: 'failed' };
+  button.listeners.pointerdown({ button: 0, preventDefault() {} });
+  button.detached = true;
+  await new Promise(setImmediate);
+  t.mock.timers.tick(60_000);
+  const later = view.renderLimitProviderSolo('kimi', 'Kimi', row, '#fff');
+  assert.equal(later.find('limit-refresh-status').textContent, '');
+  assert.equal(later.find('limit-refresh-button').classList.contains('is-refresh-error'), false);
+});
+
+test('a background probe spins only the rows it is for, and only once it is not a blink', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 });
+  const at = new Date().toISOString();
+  const accounts = ['a', 'b'].map((id) => ({
+    provider: 'codex', accountKey: `key-${id}`, accountEmail: `${id}@example.com`, status: 'ok', updatedAt: at,
+    windows: [{ kind: 'weekly', label: 'Weekly', usedPercent: 40 }]
+  }));
+  let probes = [];
+  const view = dockView({}, { accountRefresh: {
+    available: () => true, probes: () => probes, refresh: async () => {}
+  } });
+  const group = view.renderLimitProviderGroup('codex', 'Codex', accounts, '#fff');
+  const buttons = [...group.walk()].filter((node) => node.classNames.has('limit-refresh-button'));
+  const spinning = () => buttons.map((button) => button.classList.contains('is-refreshing'));
+
+  // A probe that answers quickly never shows at all.
+  probes = [{ provider: 'codex', account: null }];
+  view.syncLimitRefreshButtons();
+  t.mock.timers.tick(300);
+  probes = [];
+  view.syncLimitRefreshButtons();
+  t.mock.timers.tick(1000);
+  assert.deepEqual(spinning(), [false, false]);
+
+  // A slower one appears after the delay, for its own account only.
+  probes = [{ provider: 'codex', account: { field: 'email', value: 'a@example.com' } }];
+  view.syncLimitRefreshButtons();
+  assert.deepEqual(spinning(), [false, false]);
+  t.mock.timers.tick(400);
+  assert.deepEqual(spinning(), [true, false]);
+  // Ending just after it appeared still holds the minimum.
+  t.mock.timers.tick(100);
+  probes = [];
+  view.syncLimitRefreshButtons();
+  assert.deepEqual(spinning(), [true, false]);
+  t.mock.timers.tick(700);
+  assert.deepEqual(spinning(), [false, false]);
+
+  // Another provider's probe leaves these rows alone.
+  probes = [{ provider: 'claude', account: null }];
+  view.syncLimitRefreshButtons();
+  t.mock.timers.tick(1000);
+  assert.deepEqual(spinning(), [false, false]);
+});
+
+test('a row synced from another device draws no refresh button', () => {
+  const view = dockView({ showLimitSource: true, provenanceContext: {
+    localDeviceId: 'here', syncActive: true,
+    devices: [{ deviceId: 'here', name: 'Here' }, { deviceId: 'there', name: 'There' }]
+  } }, { accountRefresh: { available: () => true, probes: () => [], refresh: async () => {} } });
+  const row = (sourceDeviceId) => view.renderLimitProviderSolo('claude', 'Claude', {
+    provider: 'claude', accountKey: 'k', status: 'ok', updatedAt: new Date().toISOString(), sourceDeviceId,
+    windows: [{ kind: 'session', label: 'Session', usedPercent: 10 }]
+  }, '#fff');
+  assert.ok(row('here').find('limit-refresh-button'));
+  assert.equal(row('there').find('limit-refresh-button'), null);
+});
+
+test('the dock card wires the row refresh through its own narrow bridge', () => {
+  const dock = fs.readFileSync(path.join(root, 'src/electron/renderer/edgeDock/dock.js'), 'utf8');
+  const wiring = balancedCall(dock, 'accountRefresh: {');
+  assert.match(wiring, /bridge\.refreshLimitAccount/);
+  assert.match(wiring, /LIMIT_PROVIDER_IDS\.includes/);
+  const preload = fs.readFileSync(path.join(root, 'src/electron/edgeDock/preload.js'), 'utf8');
+  assert.match(preload, /refreshLimitAccount: \(provider, account\) => ipcRenderer\.invoke\('edgeDock:refreshLimitAccount'/);
+});
 
 function limitsSubscriptionPool(localProviders, aggregateProviders) {
   const app = fs.readFileSync(path.join(root, 'src/electron/renderer/app.js'), 'utf8');
@@ -402,6 +636,63 @@ test('Notion rolling and monthly allowances render in both display modes and hid
   assert.equal(JSON.stringify(provider), before);
 });
 
+test('Notion personal credit pools show their own amounts, percentages and resets', () => {
+  const now = Date.now();
+  const provider = normalizeLimitProvider({
+    provider: 'notion', status: 'ok', source: 'web',
+    windows: [
+      { kind: 'billing', label: 'Standard', used: 150.25, limit: 1500, usedPercent: 150.25 / 1500 * 100,
+        resetsAt: new Date(now + 86400000).toISOString() },
+      { kind: 'billing', label: 'Select', used: 0, limit: 500, usedPercent: 0,
+        resetsAt: new Date(now + 2 * 86400000).toISOString() }
+    ]
+  });
+  const usedView = dockView({ showLimitUsed: true });
+  const usedCard = usedView.renderProviderWindows(provider, '#888888');
+  assert.deepEqual(windowTitles(usedCard), ['Standard', 'Select']);
+  assert.deepEqual(usedCard.children.map((row) => row.find('limit-detail')?.textContent), ['150.25/1500', '0/500']);
+  assert.match(usedCard.children[0].text, /10% used/);
+  assert.match(usedCard.children[1].text, /0% used/);
+  assert.deepEqual(usedCard.children.map((row) => row.dataset.limitResetAt), provider.windows.map((window) => window.resetsAt));
+  assert.ok(usedCard.children.every((row) => row.find('limit-reset').text));
+
+  const remainingCard = dockView().renderProviderWindows(provider, '#888888');
+  assert.deepEqual(remainingCard.children.map((row) => row.find('limit-detail')?.textContent), ['1349.75/1500', '500/500']);
+  const select = usedView.limitProviderUsageItems([provider]).find((item) => item.label === 'Select');
+  assert.ok(select);
+  const filteredView = dockView({ limitProviderHiddenItems: { notion: [select.id] } });
+  assert.deepEqual(windowTitles(filteredView.renderProviderWindows(provider, '#888888')), ['Standard']);
+});
+
+test('Qoder personal and team credits render as independent, hideable windows', () => {
+  const now = Date.now();
+  const provider = normalizeLimitProvider({
+    provider: 'qoder', status: 'ok', source: 'web',
+    windows: [
+      { kind: 'billing', label: 'Credits', used: 25, limit: 100, usedPercent: 25, remaining: 75,
+        resetsAt: new Date(now + 6 * 60 * 60 * 1000).toISOString() },
+      { kind: 'billing', label: 'Team credits', used: 10, limit: 50, usedPercent: 20, remaining: 40,
+        resetsAt: new Date(now + 30 * 24 * 60 * 60 * 1000).toISOString() }
+    ]
+  });
+  const view = dockView();
+  const card = view.renderProviderWindows(provider, '#2ADB5C');
+  assert.equal(card.children.length, 2);
+  assert.deepEqual(
+    card.children.map((row) => row.children[0].children[0].textContent),
+    ['Credits', 'Team credits']
+  );
+  assert.match(card.text, /75% left/);
+  assert.match(card.text, /80% left/);
+  const items = view.limitProviderUsageItems([provider]);
+  assert.equal(items.length, 2);
+  for (const item of items) {
+    const hidden = dockView({ limitProviderHiddenItems: { qoder: [item.id] } });
+    assert.equal(hidden.renderProviderWindows(provider, '#2ADB5C').children.length, 1);
+    assert.deepEqual(hidden.limitProviderUsageItems([provider]), items);
+  }
+});
+
 test('Manus daily refresh credits and credits balance render in both display modes and hide independently', () => {
   const nextRefreshTime = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString();
   const { windows } = parseManusCredits({ ...manusCreditsFixture, nextRefreshTime });
@@ -448,6 +739,59 @@ test('Manus refresh and monthly quotas share a row before balance and hide indep
       const hidden = dockView({ showLimitUsed, limitProviderHiddenItems: { manus: [item.id] } });
       assert.equal(hidden.renderProviderWindows(provider, '#429DFA').children.length, 2);
     }
+  }
+});
+
+test('Hark daily, period, feature, and top-up rows render and hide independently', () => {
+  const provider = normalizeLimitProvider({ provider: 'hark', status: 'ok', windows: [
+    { kind: 'daily', label: 'Daily', used: 1, remaining: 3, limit: 4 },
+    { kind: 'billing', label: 'Monthly', used: 2, remaining: 6, limit: 8 },
+    { kind: 'billing', label: 'Monthly Messages', used: 1, limit: 4 },
+    { kind: 'billing', label: 'Monthly Messages tokens', used: 1, limit: 4 },
+    { kind: 'billing', label: 'Top-up', metric: 'spend', used: 2.5, currency: 'USD', showMeter: false }
+  ] });
+  const card = dockView().renderProviderWindows(provider, '#1C1C1C');
+  assert.deepEqual(
+    [...card.children].map((row) => row.children[0].children[0].textContent),
+    ['Daily', 'Monthly', 'Monthly Messages', 'Monthly Messages tokens', 'Top-up']
+  );
+  assert.match(card.children[0].text, /3 \/ 4/);
+  const used = dockView({ showLimitUsed: true }).renderProviderWindows(provider, '#1C1C1C');
+  assert.match(used.children[0].text, /1 \/ 4/);
+  assert.match(card.children[4].text, /\$2\.50 spent/);
+  const items = dockView().limitProviderUsageItems([provider]);
+  assert.equal(items.length, 5);
+  for (const item of items) {
+    const hidden = dockView({ limitProviderHiddenItems: { hark: [item.id] } });
+    assert.equal(hidden.renderProviderWindows(provider, '#1C1C1C').children.length, 4);
+  }
+});
+
+test('Hermes daily, weekly, monthly and large-model allowances all render beside the top-up balance', () => {
+  // The generic layout draws only session and weekly windows, which would drop
+  // three of the four Nous Portal allowances.
+  const { parseHermesAccount } = require('../../src/shared/providers/hermes/limits');
+  const now = Date.parse('2026-12-17T08:00:00.000Z');
+  const provider = normalizeLimitProvider({ provider: 'hermes', status: 'ok', ...parseHermesAccount({
+    paid_service_access: { purchased_credits_remaining: 12.5 },
+    usage_window: { gauges: [
+      { id: 'day', scope: 'all', used_bp: 3100 },
+      { id: 'week', scope: 'all', used_bp: 5800 },
+      { id: 'month', scope: 'all', used_bp: 2200 },
+      { id: 'top_tier', scope: 'top_tier', used_bp: 7400 }
+    ] }
+  }, now) });
+  const card = dockView().renderProviderWindows(provider, '#D4AF37');
+  assert.deepEqual(
+    [...card.children].map((row) => row.children[0].children[0].textContent),
+    ['Daily', 'Weekly', 'Monthly', 'Large models', 'Top-up credits']
+  );
+  assert.match(card.children[4].text, /\$12\.50/);
+  const items = dockView().limitProviderUsageItems([provider]);
+  assert.equal(items.length, 5);
+  for (const item of items) {
+    const hidden = dockView({ limitProviderHiddenItems: { hermes: [item.id] } });
+    assert.equal(hidden.renderProviderWindows(provider, '#D4AF37').children.length, 4);
   }
 });
 
@@ -602,7 +946,7 @@ test('default provider balance rendering follows the credits marker without a pr
     'MiniMax extra pools and Spend do not change the default provider policy');
 });
 
-test('Home text and bars use the plan text rendered by Limits account rows', () => {
+test('Home rows, text and bars use the plan text rendered by Limits account rows', () => {
   const window = { kind: 'weekly', remainingPercent: 40 };
   const fixtures = [
     [{ provider: 'codex', status: 'ok', planLabel: 'Plus' }],
@@ -622,7 +966,7 @@ test('Home text and bars use the plan text rendered by Limits account rows', () 
   const end = app.indexOf('function homeLimitWindowLabel(', start);
   const renderStart = app.indexOf('function renderHomeLimitModule()');
   const renderEnd = app.indexOf('function renderHomeModelModule(', renderStart);
-  for (const homeLimitDisplayMode of ['text', 'bars']) {
+  for (const homeLimitDisplayMode of ['rows', 'text', 'bars']) {
     for (const maskLimitAccountEmails of [true, false]) {
       const settings = { homeLimitDisplayMode, maskLimitAccountEmails, homeLimitAccountCount: 20 };
       const view = dockView(settings);
@@ -637,9 +981,12 @@ test('Home text and bars use the plan text rendered by Limits account rows', () 
           .filter((node) => node.classNames.has('limit-row') && node.children[1]?.classNames?.has('limit-windows'))
           .map((row) => row.children[0].find('limit-plan').textContent);
         const home = vm.runInNewContext(`${app.slice(start, end)}; homeLimitRows();`, {
+          accountSlotLists: {},
           state: { stats: { limits: { providers } }, settings },
+          homeModulePreferencesApi: require('../../src/electron/renderer/homeModulePreferences'),
           enabledLimitProviderSet: () => new Set([id]),
           hiddenHomeLimitProviderSet: () => new Set(),
+          desktopLimitProviders: () => [{ id, label: id }], desktopLimitRecords: () => providers,
           LIMIT_PROVIDERS: [{ id, label: id }],
           limitProviderOrderApi: require('../../src/electron/renderer/limits/providerOrder'),
           limitUsageItemsApi: require('../../src/shared/limits/usageItems'),
@@ -648,7 +995,8 @@ test('Home text and bars use the plan text rendered by Limits account rows', () 
           limitWindowsView: view,
           limitAccountTitle: view.limitAccountTitle,
           ...limitWindowLabels,
-          clientColors: {}
+          clientColors: {},
+          modelColors: {}
         });
         assert.deepEqual(Array.from(home, (row) => row.plan), limitsPlans, `${id}: ${homeLimitDisplayMode}, mask=${maskLimitAccountEmails}`);
         const body = new FakeElement('div');
@@ -660,7 +1008,12 @@ test('Home text and bars use the plan text rendered by Limits account rows', () 
           applyHomeListMark() {},
           iconKindFor: () => id,
           homeLimitWindowLabel: () => 'Weekly',
+          homeLimitResetText: () => ({ text: '', full: '' }),
+          formatLimitBoundary: () => '',
+          homeModulePreferencesApi: require('../../src/electron/renderer/homeModulePreferences'),
+          homeOverviewApi: require('../../src/electron/renderer/homeOverview'),
           formatHomeLimitWindowValue: () => '40% left',
+          formatPercent: (value) => `${value}%`,
           isCreditsWindow: balanceDisplay.isCreditsWindow,
           limitFillPercent: limitDisplayMode.limitFillPercent,
           optionalFiniteNumber: Number,
@@ -676,7 +1029,8 @@ test('Home text and bars use the plan text rendered by Limits account rows', () 
         for (const row of body.children) {
           const plan = row.find('home-limit-plan');
           if (plan) assert.equal(plan.attributes['aria-label'], plan.textContent);
-          assert.equal(Boolean(row.find('limit-meter')), homeLimitDisplayMode === 'bars');
+          // The rows layout draws its own meter; the classic bars keep the shared one.
+          assert.equal(Boolean(row.find('home-limit-meter') || row.find('limit-meter')), homeLimitDisplayMode !== 'text');
         }
       }
     }
@@ -756,7 +1110,7 @@ test('every preference the shared view reads reaches the dock through the appear
   // further out, so the push has to be the projection itself.
   assert.match(main, /controller\.setAppearance\(edgeDockAppearance\(/);
   const controller = fs.readFileSync(path.join(root, 'src/electron/edgeDock/controller.js'), 'utf8');
-  assert.match(controller, /const base = \{ surface, side, platform, osRelease: os\.release\(\), appearance,/);
+  assert.match(controller, /appearance: \{ \.\.\.appearance, themeColors: resolvedThemeColors\(\) \}/);
 });
 
 test('cash-balance cards share the Spend tooltip and its hide/show identity', () => {
@@ -937,20 +1291,22 @@ test('Ollama hides spending details when that usage item is disabled and keeps s
 
 function renderHomeLimitFixture(rows) {
   const source = fs.readFileSync(path.join(root, 'src/electron/renderer/app.js'), 'utf8');
-  const functions = ['homeModuleShell', 'homeLimitWindowLabel', 'formatHomeLimitWindowValue', 'renderHomeLimitModule'].map((name) => {
+  const functions = ['homeModuleShell', 'homeVendorColorsEnabled', 'homeNearBlackColor', 'homeVendorRevealColor', 'homeLimitWindowLabel', 'homeLimitResetText', 'formatHomeLimitWindowValue', 'renderHomeLimitModule'].map((name) => {
     const start = source.indexOf(`function ${name}(`);
     return source.slice(start, source.indexOf('\n}\n', start) + 2);
   }).join('\n');
   const context = {
     document: { createElement: (tag) => new FakeElement(tag) }, homeLimitRows: () => rows,
     els: { homePanel: { children: [] } }, pluginContent: null,
-    state: { settings: { homeLimitDisplayMode: 'bars' } }, VIEW_ICON_CLASSES: {}, renderBreakdownChange() {},
+    state: { settings: { homeLimitDisplayMode: 'rows' } }, VIEW_ICON_CLASSES: {}, renderBreakdownChange() {},
+    homeModulePreferencesApi: require('../../src/electron/renderer/homeModulePreferences'),
     t: (key) => i18n.translate('en', key), applyHomeListMark() {}, iconKindFor: () => '',
     limitWindowsView: dockView(), limitProviderPresentationApi: limitPresentationApi,
     isCreditsWindow: balanceDisplay.isCreditsWindow, formatCompactMoney: balanceDisplay.formatCompactMoney,
     currentLocale: () => 'en', formatPercent: (n) => `${n}%`,
     limitModeSuffix: limitDisplayMode.limitModeSuffix, limitFillPercent: limitDisplayMode.limitFillPercent,
     formatLimitBoundary: () => '', optionalFiniteNumber: (n) => n == null ? null : Number(n),
+    homeOverviewApi: require('../../src/electron/renderer/homeOverview'),
     // The card also draws the "spent today" line for credits-only providers;
     // this fixture has no poll history, so it reports none.
     creditSpendToday: () => 0, formatCredits: String,
@@ -962,7 +1318,7 @@ function renderHomeLimitFixture(rows) {
   return context.result;
 }
 
-test('Home renders Ollama included quota before balance on separate full-width rows with the shared tooltip', () => {
+test('Home renders Ollama included quota before balance on separate rows with the shared tooltip', () => {
   const { parseOllamaBalance } = require('../../src/shared/providers/ollama/limits');
   const { homeLimitAccounts } = require('../../src/electron/renderer/homeOverview');
   const parsed = parseOllamaBalance({ included: { balance_usd: 52.5, allowance_usd: 60 }, purchased: { balance_usd: 18.25 } });
@@ -970,14 +1326,15 @@ test('Home renders Ollama included quota before balance on separate full-width r
   const result = renderHomeLimitFixture(rows);
   const readings = [...result.walk()].filter((node) => node.classNames.has('home-limit-window'));
   assert.equal(readings.length, 2);
-  assert.ok(readings.every((node) => node.classNames.has('home-limit-window-wide')));
+  assert.equal(readings[0].find('home-limit-reading-wide'), null, 'the included quota keeps its meter column');
+  assert.ok(readings[1].find('home-limit-reading-wide'), 'the wallet amount spans the meter column');
   assert.equal(readings[1].find('home-limit-window-label').textContent, 'Credit balance');
   assert.equal(readings[1].find('home-list-value').textContent, '$18.25');
-  assert.equal(readings[1].find('limit-meter'), null);
+  assert.equal(readings[1].find('home-limit-meter'), null);
   assert.equal(readings[1].find('limit-detail-tooltip').text, 'Monthly credits used $7.50');
   assert.equal(readings[1].find('limit-detail-tooltip-trigger').tabIndex, 0);
   assert.equal(readings[0].find('home-list-value').textContent, '$52.50');
-  assert.ok(readings[0].find('limit-meter'));
+  assert.ok(readings[0].find('home-limit-meter'));
 });
 
 test('Ollama refill tooltips expose complete accessible names on cards and Home', () => {
@@ -1038,10 +1395,10 @@ test('Home retains standalone Ollama spending after legacy quotas when balance i
       const readings = [...result.walk()].filter((node) => node.classNames.has('home-limit-window'));
       assert.equal(readings.length, hiddenSpend ? 2 : 3);
       assert.equal(result.text.includes('$4.50'), !hiddenSpend);
-      assert.ok(readings.every((node) => node.classNames.has('home-limit-window-wide')));
       if (!hiddenSpend) {
         assert.equal(readings.at(-1).find('home-limit-window-label').textContent, 'Monthly credits used');
         assert.equal(readings.at(-1).find('limit-meter'), null);
+        assert.ok(readings.at(-1).find('home-limit-reading-wide'));
       }
     }
   }
@@ -1130,14 +1487,15 @@ test('a third-party card summarizes Today and Month and details every period', (
 });
 
 test('a third-party tooltip keeps account details above spend without duplicate spoken periods', () => {
-  const card = dockView().renderProviderWindows({
+  const provider = {
     provider: 'thirdparty', adapterId: 'newapi-account', status: 'ok', planLabel: 'Account',
     windows: [{ kind: 'billing', metric: 'credits', label: 'Balance', remaining: 11.42, limit: 30, currency: 'USD' }],
     balance: {
       amount: 11.42, currency: 'USD', todaySpend: 0, weekSpend: 1.44,
       monthSpend: 1.44, allTimeSpend: 18.58, requestCount: 12345, quotaGroup: 'default'
     }
-  }, '#888888');
+  };
+  const card = dockView().renderProviderWindows(provider, '#888888');
   const tooltip = card.find('limit-detail-tooltip');
   const rows = tooltip.children.map((row) => row.text);
   assert.deepEqual(rows, [
@@ -1148,6 +1506,29 @@ test('a third-party tooltip keeps account details above spend without duplicate 
   const spoken = card.find('limit-spend').attributes['aria-label'];
   assert.equal(spoken.match(/Today/g)?.length, 1);
   assert.equal(spoken.match(/Month/g)?.length, 1);
+
+  let detachedRows;
+  const detachedCard = dockView({}, {
+    detachedSpendTooltip: {
+      openIfClipped(_anchor, _tooltip, entries) {
+        const document = { createElement: tag => new FakeElement(tag) };
+        detachedRows = detailTooltipNode(document, entries).children.map(row => row.text);
+        return true;
+      },
+      close() {}
+    }
+  }).renderProviderWindows(provider, '#888888');
+  const trigger = detachedCard.find('limit-spend-info-wrap');
+  trigger.isConnected = true;
+  trigger.getBoundingClientRect = () => ({ top: 80 });
+  const detachedTooltip = detachedCard.find('limit-detail-tooltip');
+  detachedTooltip.childElementCount = detachedTooltip.children.length;
+  detachedTooltip.offsetHeight = 130;
+  detachedTooltip.showPopover = () => { detachedTooltip.opened = true; };
+  detachedTooltip.hidePopover = () => { detachedTooltip.opened = false; };
+  trigger.listeners.pointerenter({ type: 'pointerenter' });
+  assert.equal(detachedTooltip.opened, false);
+  assert.deepEqual(detachedRows, rows);
 });
 
 test('a third-party card falls back to all-time when dashboard periods are unknown', () => {
@@ -1318,7 +1699,8 @@ test('a MiMo wallet meters against its month spend and carries the spend line', 
     Math.abs(Number(card.find('limit-meter-fill').style['--bar-scale']) - 0.5169) < 0.001,
     'the bar is the wallet against its month spend'
   );
-  assert.match(labels[0], /Balance ¥9\.95 Gift ¥9\.95 · Cash ¥0\.00/);
+  assert.match(labels[0], /Balance ¥9\.95/);
+  assert.ok([...card.walk()].some(node => node.getAttribute('aria-label') === 'Gift: ¥9.95, Cash: ¥0.00'));
   // This fixture has no locally tracked Today or Week spend.
   const spend = card.find('limit-spend');
   assert.ok(spend, 'the card should carry the spend row the wallet providers have');
@@ -1568,10 +1950,9 @@ for (const id of ['codex', 'minimax']) {
     assert.equal(group.find('limit-plan').textContent, '4 accounts');
     assert.equal([...group.walk()].filter((node) => node.classNames.has('limit-account-row')).length, 4);
 
-    // A provider with no count phrase of its own prints nothing rather than the
-    // untranslated key.
+    // Providers without specialized wording show the shared localized count.
     const untranslated = dockView().renderLimitProviderGroup('deepseek', 'DeepSeek', [account('a@x'), account('b@x')], '#4D6BFE');
-    assert.equal(untranslated.find('limit-plan').textContent, '');
+    assert.equal(untranslated.find('limit-plan').textContent, '2 accounts');
   });
 }
 
@@ -1676,6 +2057,40 @@ test('a provider that drops its mark inside a group keeps it standing alone', ()
   }
 });
 
+test('MiMo hidden products retain recovery and subscription access without empty account rows', () => {
+  const console = { provider: 'mimo', status: 'ok', accountKey: 'console', accountName: 'MiMo abcdef1',
+    accountLabel: 'Console', planLabel: 'Pay-as-you-go', windows: [{ kind: 'billing', metric: 'credits', label: 'Balance', remaining: 10, currency: 'CNY' }] };
+  const membership = { provider: 'mimo', status: 'ok', accountKey: 'membership', accountName: 'MiMo abcdef1',
+    accountLabel: 'Desktop Membership', planLabel: 'Pro', windows: [{ kind: 'weekly', usedPercent: 20 }] };
+  const hidden = dockView({ limitProviderHiddenItems: { mimo: ['credits'] } });
+  const partlyHidden = hidden.renderLimitProviderGroup('mimo', 'MiMo', [console, membership], '#000000');
+  assert.doesNotMatch(partlyHidden.text, /Pay-as-you-go|Balance/);
+  assert.match(partlyHidden.text, /Pro|Weekly/);
+  const failed = { ...membership, status: 'unauthorized', windows: [] };
+  const mixed = hidden.renderLimitProviderGroup('mimo', 'MiMo', [console, failed], '#000000');
+  assert.doesNotMatch(mixed.text, /Pay-as-you-go|Balance/);
+  assert.match(mixed.text, /Desktop/);
+  assert.match(mixed.text, /Sign in again/);
+  const subscription = { id: 'mimo-console', provider: 'mimo', kind: 'subscription', accountKey: 'console',
+    planName: 'Console plan', amountMinor: 1000, currency: 'CNY', intervalCount: 1, interval: 'month',
+    startDate: '2026-08-01', autoRenew: true, topUps: [], binding: { accountKey: 'console' } };
+  const subscribed = dockView({ limitProviderHiddenItems: { mimo: ['credits'] },
+    subscriptions: [subscription], accounts: [console, membership] })
+    .renderLimitProviderGroup('mimo', 'MiMo', [console, membership], '#000000');
+  assert.match(subscribed.text, /Pay-as-you-go/);
+  assert.match(subscribed.text, /Price ¥10\.00/);
+  const unbound = { ...subscription, binding: undefined };
+  const allHidden = dockView({ limitProviderHiddenItems: { mimo: ['credits'] },
+    subscriptions: [unbound], accounts: [console, { ...console, accountKey: 'other', accountName: 'MiMo abcdef2' }] })
+    .renderLimitProviderGroup('mimo', 'MiMo', [console], '#000000');
+  assert.match(allHidden.text, /Subscriptions/);
+  const otherAccount = { ...console, accountKey: 'other', accountName: 'MiMo abcdef2' };
+  const remaining = dockView({ limitProviderHiddenItems: { mimo: ['credits'] },
+    subscriptions: [subscription], accounts: [console, membership, otherAccount] })
+    .renderLimitProviderGroup('mimo', 'MiMo', [console, membership, otherAccount], '#000000');
+  assert.match(remaining.text, /MiMo abcdef1/);
+});
+
 test('MiMo groups products under each account and keeps their own plan and status', () => {
   const view = dockView();
   const rows = [
@@ -1689,12 +2104,16 @@ test('MiMo groups products under each account and keeps their own plan and statu
   ]);
   assert.equal(group.find('limit-plan').textContent, '2 accounts');
   const products = accounts.map((account) => account.find('limit-account-list').children[0]);
-  // Product rows name nothing: the plan cell and the readings carry what they are.
-  for (const row of products) {
-    assert.equal(row.find('limit-name-title'), null, 'the lane word stays off the screen');
-  }
+  assert.deepEqual(products.map(row => row.find('limit-name-title').textContent), ['Desktop', 'Desktop']);
   assert.equal(products[0].find('limit-plan').textContent, 'Pro');
   assert.equal(products[1].find('limit-plan')?.textContent ?? '', '');
+  const hiddenConsole = { ...rows[0], accountKey: 'console', accountLabel: 'Console', accountEmail: 'user@example.com',
+    windows: [{ kind: 'billing', metric: 'credits', remaining: 10, currency: 'CNY' }] };
+  const before = view.renderLimitProviderGroup('mimo', 'MiMo', [hiddenConsole, ...rows], '#000000');
+  const after = dockView({ limitProviderHiddenItems: { mimo: ['credits'] } })
+    .renderLimitProviderGroup('mimo', 'MiMo', [hiddenConsole, ...rows], '#000000');
+  const accountTitles = card => card.textOf('limit-name-title').filter(title => !['Console', 'Desktop'].includes(title));
+  assert.deepEqual(accountTitles(after), accountTitles(before));
   // INVITE hides the plan name but retains the quota that identifies the row.
   assert.match(products[1].text, /Weekly/);
   assert.match(products[1].text, /75%/);
@@ -1710,24 +2129,19 @@ test('one MiMo account uses the provider heading and separate product rows', () 
   assert.equal(group.find('limit-name-title').textContent, 'Xiaomi MiMo');
   assert.equal(group.find('limit-plan').textContent, '');
   const products = group.find('limit-account-list').children;
-  // The healthy row names nothing; the refused lane has no reading left, so its
-  // row carries the lane word the wire gave it.
-  assert.equal(products[0].find('limit-name-title'), null);
-  assert.equal(products[1].find('limit-name-title').textContent, 'Desktop Membership');
+  assert.deepEqual(products.map(row => row.find('limit-name-title').textContent), ['Console', 'Desktop']);
   assert.match(products[0].text, /9\.95/);
   assert.match(products[1].text, /Sign in again/);
 });
 
-test('a healthy MiMo product row names nothing; a refused one keeps its lane word', () => {
+test('MiMo product subheadings retain their plans, recovery text and legacy identity fallback', () => {
   const view = dockView();
   {
     const card = view.renderLimitProviderSolo('mimo', 'Xiaomi MiMo', {
       provider: 'mimo', status: 'ok', sourceDetail: 'app', accountLabel: 'Console',
       planLabel: 'Pay-as-you-go', windows: []
     }, '#000000');
-    // The readings and the plan cell say what the row is.
-    assert.deepEqual(card.textOf('limit-name-title'), ['Xiaomi MiMo']);
-    assert.equal(card.text.includes('Console'), false);
+    assert.deepEqual(card.textOf('limit-name-title'), ['Xiaomi MiMo', 'Console']);
     assert.equal(card.find('limit-account-list').children[0].find('limit-plan').textContent, 'Pay-as-you-go');
   }
   {
@@ -1735,7 +2149,7 @@ test('a healthy MiMo product row names nothing; a refused one keeps its lane wor
       provider: 'mimo', status: 'unauthorized', sourceDetail: 'app', accountLabel: 'Desktop Membership',
       planLabel: 'Pay-as-you-go', windows: []
     }, '#000000');
-    assert.deepEqual(card.textOf('limit-name-title'), ['Xiaomi MiMo', 'Desktop Membership']);
+    assert.deepEqual(card.textOf('limit-name-title'), ['Xiaomi MiMo', 'Desktop']);
     assert.equal(card.find('limit-account-list').children[0].find('limit-plan').textContent, 'Sign in again');
   }
   {
@@ -1751,7 +2165,7 @@ test('a healthy MiMo product row names nothing; a refused one keeps its lane wor
     // name, disambiguated by an opaque key fingerprint because both rows
     // describe themselves identically.
     const products = group.find('limit-account-list').children;
-    assert.equal(products[0].find('limit-name-title'), null);
+    assert.equal(products[0].find('limit-name-title').textContent, 'Console');
     assert.match(products[1].find('limit-name-title').textContent, /^MiMo abcdefa · #[a-z0-9]+$/);
   }
   const unconfigured = view.renderLimitProviderSolo('mimo', 'Xiaomi MiMo', {
@@ -1775,11 +2189,6 @@ test('MiMo keeps different accounts apart when emails mask alike', () => {
     'j***s@example.com · Profile · MiMo abcdef6'
   ]);
   assert.equal(group.find('limit-plan').textContent, '2 accounts');
-  for (const account of accounts) {
-    for (const product of account.find('limit-account-list').children) {
-      assert.equal(product.find('limit-name-title'), null, 'the lane word stays off the screen');
-    }
-  }
 });
 
 test('a group-only plan replacement leaves a solo row its plan', () => {
@@ -2368,15 +2777,24 @@ test('an Antigravity group whose rows are all unchecked goes with them', () => {
   assert.doesNotMatch(card.text, /Claude/);
 });
 
-for (const unavailable of [false, true]) for (const showLimitUsed of [false, true]) test(`Antigravity keeps the original quota pairs above Argon weekly with Claude 5-hour ${unavailable ? 'unavailable' : 'available'} in ${showLimitUsed ? 'used' : 'remaining'} mode`, () => {
+const antigravityWeeklyBlockNote = 'You have hit your weekly limit, the 5-hour limit does not currently apply. Your weekly limit will fully refresh in 20 hours, 50 minutes.';
+
+for (const state of ['available', 'blocked by weekly quota', 'unavailable']) for (const showLimitUsed of [false, true]) test(`Antigravity keeps the original quota pairs above Argon weekly with Claude 5-hour ${state} in ${showLimitUsed ? 'used' : 'remaining'} mode`, () => {
+  const disabled = state !== 'available';
+  const blocked = state === 'blocked by weekly quota';
+  const weeklyRemaining = state === 'unavailable' ? 25 : 0;
+  const description = blocked ? antigravityWeeklyBlockNote : 'No five-hour reading.';
   const record = normalizeLimitProvider({
     provider: 'antigravity',
     windows: [
       { kind: 'weekly', label: 'Gemini 4 Argon weekly', usedPercent: 63 },
       { kind: 'session', label: 'Gemini 5-hour', usedPercent: 2 },
       { kind: 'weekly', label: 'Gemini weekly', usedPercent: 1 },
-      { kind: 'session', label: 'Claude/GPT 5-hour', usedPercent: unavailable ? null : 0, showMeter: !unavailable },
-      { kind: 'weekly', label: 'Claude/GPT weekly', usedPercent: 100 }
+      { kind: 'session', label: 'Claude/GPT 5-hour', usedPercent: disabled ? null : 0, showMeter: !disabled,
+        resetsAt: blocked ? new Date(Date.now() + 4 * 3_600_000).toISOString() : undefined,
+        resetDescription: disabled ? description : '' },
+      { kind: 'weekly', label: 'Claude/GPT weekly', usedPercent: 100 - weeklyRemaining,
+        resetsAt: new Date(Date.now() + 20 * 3_600_000).toISOString() }
     ]
   });
   const before = structuredClone(record);
@@ -2401,8 +2819,8 @@ for (const unavailable of [false, true]) for (const showLimitUsed of [false, tru
     'Claude/GPT · Weekly',
     'Gemini 4 Argon · Weekly'
   ]);
-  assert.equal([...card.walk()].filter((node) => node.classNames.has('limit-meter')).length, unavailable ? 4 : 5);
-  const expectedRemaining = [98, 99, unavailable ? null : 100, 0, 37];
+  assert.equal([...card.walk()].filter((node) => node.classNames.has('limit-meter')).length, state === 'unavailable' ? 4 : 5);
+  const expectedRemaining = [98, 99, blocked ? 0 : disabled ? null : 100, weeklyRemaining, 37];
   const rows = [...card.walk()].filter((node) => node.classNames.has('limit-window'));
   rows.forEach((row, index) => {
     const remaining = expectedRemaining[index];
@@ -2416,18 +2834,41 @@ for (const unavailable of [false, true]) for (const showLimitUsed of [false, tru
       assert.equal(Number(fill.style['--bar-scale']), percent / 100);
     }
   });
+  if (blocked) assert.match(rows[2].find('limit-reset').textContent, /^Reset /);
+  else assert.equal(rows[2].find('limit-reset').textContent, state === 'unavailable' ? description : '');
+  assert.match(rows[3].find('limit-reset').textContent, /^Reset /);
   assert.deepEqual(record, before, 'display ordering does not mutate the normalized quota record');
+});
+
+for (const { scenario, weeklyUsed, description } of [
+  { scenario: 'the five-hour reading is missing', weeklyUsed: 100, description: 'No five-hour reading.' },
+  { scenario: 'Weekly rounds to zero', weeklyUsed: 99.9996, description: antigravityWeeklyBlockNote }
+]) test(`Antigravity keeps the five-hour note when ${scenario}`, () => {
+  const record = normalizeLimitProvider({
+    provider: 'antigravity',
+    windows: [
+      { kind: 'session', label: 'Claude/GPT 5-hour', showMeter: false, resetDescription: description },
+      { kind: 'weekly', label: 'Claude/GPT weekly', usedPercent: weeklyUsed }
+    ]
+  });
+  const card = dockView().renderProviderWindows(record, '#4285F4');
+  const [session, weekly] = card.find('limit-window-group-items').children;
+  assert.equal(session.find('limit-meter'), null);
+  assert.equal(session.find('limit-reset').textContent, description);
+  assert.match(weekly.text, /0% left/);
 });
 
 test('Antigravity OAuth legacy fallback keeps unknown, exhausted and numeric quotas distinct in both display modes', async () => {
   const resetTime = '2030-06-03T04:00:00Z';
   const providers = await fetchAntigravityLimits({
+    antigravityQuotaSource: 'auto',
     antigravityManagedAccounts: [{
       id: 'legacy', accountEmail: 'legacy@example.com',
       credentials: { accessToken: 'fixture-token', expiresAt: Date.now() + 3600_000,
         clientId: 'client', clientSecret: 'secret', projectId: 'fixture-project' }
     }]
   }, {
+    antigravityCliQuota: async () => null,
     antigravityProbe: async () => { throw new Error('local RPC unavailable'); },
     fetch: async (url) => {
       let payload;
@@ -2468,6 +2909,23 @@ test('Antigravity OAuth legacy fallback keeps unknown, exhausted and numeric quo
   assert.deepEqual(dockView().limitProviderUsageItems([provider]).map((item) => item.label), ['Gemini Flash', 'Claude']);
   assert.deepEqual(limitPresentationApi.limitProviderCompactWindows('antigravity', provider.windows).map((window) => window.label), ['Gemini Flash', 'Claude']);
   assert.deepEqual(provider, before, 'hidden legacy pools retain their source data');
+});
+
+test('Antigravity renders only the quota windows it reports', () => {
+  const view = dockView();
+  const provider = { provider: 'antigravity', status: 'notConfigured', windows: [] };
+  const card = view.renderLimitProviderSolo('antigravity', 'Antigravity', provider, '#4285F4');
+  assert.ok(card.text.includes('Not signed in'), card.text);
+  assert.equal(cardRows(card).length, 0);
+
+  for (const empty of [{ ...provider, accountKey: 'rpc-account' }, { ...provider, status: 'unavailable' }]) {
+    assert.equal(cardRows(view.renderProviderWindows(empty, '#4285F4')).length, 0, empty.status);
+  }
+
+  const reported = view.renderProviderWindows({ ...provider, status: 'ok', windows: [
+    { kind: 'weekly', label: 'Gemini weekly', usedPercent: 60, remainingPercent: 40 }
+  ] }, '#4285F4');
+  assert.equal(cardRows(reported).length, 1);
 });
 
 test('Antigravity hides an all-unknown legacy pool without adding a placeholder quota', () => {
@@ -2537,6 +2995,20 @@ const sparseShapeRecord = (provider) => ({
     { kind: 'billing', metric: 'credits', label: 'Quota', showMeter: false, detail: 'unlimited' }
   ]
 });
+test('grouped Alibaba rows keep a failing account\'s status instead of its region', () => {
+  const at = new Date().toISOString();
+  const rows = [
+    { provider: 'alibaba', accountKey: 'team', region: 'cn', status: 'unauthorized', windows: [] },
+    { provider: 'alibaba', accountKey: 'personal', region: 'cn-personal', status: 'ok', updatedAt: at,
+      windows: [{ kind: 'session', label: '5h', usedPercent: 10 }] }
+  ];
+  const plans = [...dockView().renderLimitProviderGroup('alibaba', 'Alibaba', rows, '#f60').walk()]
+    .filter((node) => node.classNames.has('limit-plan')).map((node) => node.textContent);
+  assert.ok(plans.includes('Sign in again'), plans.join(' | '));
+  assert.ok(plans.includes('CN · Personal'), plans.join(' | '));
+  assert.ok(!plans.includes('CN · Team'), plans.join(' | '));
+});
+
 const windowlessRecord = (provider) => ({ provider, windows: [], balance: { currency: 'USD', planStatus: 'expired' } });
 const shapeRecords = (provider) => [
   everyShapeRecord(provider), legacyShapeRecord(provider), sparseShapeRecord(provider), windowlessRecord(provider)
@@ -2627,7 +3099,7 @@ test('WorkBuddy groups count accounts and retain failures without repeating the 
 
 
 
-test('EdgeDock render hold preserves account gestures and open tooltips', () => {
+test('EdgeDock defers account gestures without holding tooltip updates', () => {
   const source = fs.readFileSync(path.join(root, 'src/electron/renderer/edgeDock/dock.js'), 'utf8');
   const start = source.indexOf('function deferBubbleRender(');
   const end = source.indexOf('bridge.onRender(render);', start);
@@ -2641,8 +3113,7 @@ test('EdgeDock render hold preserves account gestures and open tooltips', () => 
   accountHeld = true;
   assert.equal(context.deferBubbleRender(), true, 'an in-progress account gesture keeps its DOM');
   accountHeld = false; tooltipHeld = true;
-  assert.equal(context.deferBubbleRender(), true, 'an open tooltip holds the update');
-  assert.equal(context.limitTooltip.pending, true);
+  assert.equal(context.deferBubbleRender(), false, 'an open tooltip permits in-place updates');
   tooltipHeld = false;
   assert.equal(context.deferBubbleRender(), false, 'closing the tooltip releases the update');
 });
@@ -2982,7 +3453,7 @@ test('Muse additional tokens follow the existing compact-unit setting without ch
 
 test('Muse additional balance keeps the money fallback only when the website omits token text', () => {
   const { parseMuseWebSubscription } = require('../../src/shared/providers/muse/webLimits');
-  const { paid, free } = require('../fixtures/museWeb');
+  const { paid, freeNoTopup } = require('../fixtures/museWeb');
   const withSummary = normalizeLimitProvider({ provider: 'muse', source: 'web', status: 'ok', ...parseMuseWebSubscription(paid) });
   const before = JSON.stringify(withSummary);
   const fallback = normalizeLimitProvider({ ...withSummary, windows: withSummary.windows.map(window => ({ ...window, resetDescription: '' })) });
@@ -2992,7 +3463,7 @@ test('Muse additional balance keeps the money fallback only when the website omi
   assert.doesNotMatch(row.text, /Additional tokens/);
   dockView().renderProviderWindows(withSummary, '#0866FF');
   assert.equal(JSON.stringify(withSummary), before, 'presentation does not change the synced reading');
-  const noTopup = normalizeLimitProvider({ provider: 'muse', source: 'web', status: 'ok', ...parseMuseWebSubscription(free) });
+  const noTopup = normalizeLimitProvider({ provider: 'muse', source: 'web', status: 'ok', ...parseMuseWebSubscription(freeNoTopup) });
   assert.equal(dockView().renderProviderWindows(noTopup, '#0866FF').children.length, 1);
 });
 
@@ -3014,6 +3485,50 @@ test('Muse names its product sources without numbered accounts or repeated row i
     assert.equal(solo.find('limit-name-title').textContent, provider.source === 'cli' ? 'Muse Code' : 'Muse');
     assert.equal(provider.accountKey, '');
   }
+});
+
+test('Muse hides an unconfigured Code lane when Web already has a reading', () => {
+  const view = dockView();
+  const group = view.renderLimitProviderGroup('muse', 'Muse', [
+    { provider: 'muse', source: 'cli', status: 'notConfigured', windows: [] },
+    { provider: 'muse', source: 'web', status: 'ok', planLabel: 'Free', windows: [{ kind: 'weekly', remainingPercent: 97 }] }
+  ], '#0866FF');
+  assert.equal(group.find('limit-name-title').textContent, 'Muse');
+  assert.equal(group.find('limit-account-list'), null);
+  assert.doesNotMatch(group.text, /Not signed in/);
+});
+
+test('Muse account display names do not replace the provider title', () => {
+  const view = dockView();
+  const webRow = view.renderLimitProviderSolo('muse', 'Muse', {
+    provider: 'muse', source: 'web', accountDisplayName: '112', status: 'ok',
+    planLabel: 'Free', windows: [{ kind: 'weekly', remainingPercent: 97 }]
+  }, '#0866FF');
+  assert.equal(webRow.find('limit-name-title').textContent, 'Muse');
+  const cliRow = view.renderLimitProviderSolo('muse', 'Muse', {
+    provider: 'muse', source: 'cli', accountDisplayName: '112', status: 'ok',
+    windows: [{ kind: 'weekly', remainingPercent: 97 }]
+  }, '#0866FF');
+  assert.equal(cliRow.find('limit-name-title').textContent, 'Muse Code');
+  const owner = require('../../src/electron/renderer/providers/muse/windows')({});
+  assert.equal(owner.rowPolicy({ source: 'web', accountDisplayName: '112' }, '#0866FF', { grouped: false }).options.title, 'Muse');
+  assert.equal(owner.rowPolicy({ source: 'cli', accountDisplayName: '112' }, '#0866FF', { grouped: false }).options.title, 'Muse Code');
+});
+
+test('Muse keeps a group subscription when the empty Code lane is hidden', () => {
+  const subscription = {
+    id: 'muse-sub-hidden-code', provider: 'muse', kind: 'subscription', planName: 'Maximum',
+    amountMinor: 2000, currency: 'USD', intervalCount: 1, interval: 'month',
+    startDate: '2026-08-01', autoRenew: true, topUps: []
+  };
+  const providers = [
+    { provider: 'muse', source: 'cli', status: 'notConfigured', windows: [] },
+    { provider: 'muse', source: 'web', status: 'ok', planLabel: 'Free', windows: [{ kind: 'weekly', remainingPercent: 97 }] }
+  ];
+  const group = dockView({ subscriptions: [subscription], accounts: providers })
+    .renderLimitProviderGroup('muse', 'Muse', providers, '#0866FF');
+  assert.ok(group.find('limit-account-list'));
+  assert.ok(group.find('subscription-plan-wrap'));
 });
 
 test('Muse duplicate product rows identify their devices with source display off', () => {
@@ -3109,7 +3624,54 @@ test('history hover is automatic by default and optional without adding a separa
       assert.equal(preventedRepeats, 2, 'repeated Space cannot scroll the page');
       assert.equal(row.querySelectorAll('.limit-history-open').length, 0);
     }
+    const opened = [];
+    const history = { key: () => 'wallet', open: async key => opened.push(key), enter() {}, leave() {} };
+    const row = dockView({ limitsHistoryOpenMode: 'click' }, { history }).renderLimitProviderRow('mimo', 'MiMo', {
+      provider: 'mimo', status: 'ok', windows: [{ kind: 'billing', metric: 'credits', remaining: 10, currency: 'CNY' }],
+      balance: { amount: 10, currency: 'CNY', giftBalance: 5 }
+    }, '#123456');
+    row.isConnected = true;
+    row.getBoundingClientRect = () => ({ x: 0, y: 0, width: 300, height: 100 });
+    const info = [...row.walk()].find(node => node.getAttribute('aria-label') === 'Gift: ¥5.00');
+    let stopped = false;
+    const event = { target: { closest: selector => selector === '.limit-row' ? row : null }, stopPropagation() { stopped = true; } };
+    for (let target = info; target && !stopped; target = target.parent) target.listeners?.click?.(event);
+    assert.deepEqual(opened, [], 'viewing balance details does not open history');
   } finally { global.setTimeout = nativeSetTimeout; global.clearTimeout = nativeClearTimeout; }
+});
+
+test('Reset forecast blocks new history hover while the rest of the account still opens it', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const opened = [];
+  let activeKey = 'previous-account';
+  const history = { key: () => 'codex', activeKey: () => activeKey, open: async key => opened.push(key), enter() {}, leave() {} };
+  const row = dockView({ codexResetForecastEnabled: true }, { history }).renderLimitProviderRow('codex', 'Codex', {
+    provider: 'codex', status: 'ok', windows: [{ kind: 'weekly', usedPercent: 20 }]
+  }, '#123456');
+  row.isConnected = true;
+  row.getBoundingClientRect = () => ({ x: 0, y: 0, width: 300, height: 100 });
+  const forecast = row.find('codex-reset-forecast');
+  const title = row.find('limit-name-title');
+  forecast.closest = selector => selector === '.codex-reset-forecast' ? forecast : null;
+  title.closest = () => null;
+  row.contains = node => [...row.walk()].includes(node);
+  let overForecast = true;
+  const query = row.querySelector.bind(row);
+  row.querySelector = selector => selector === '.codex-reset-forecast:hover' ? (overForecast ? forecast : null) : query(selector);
+
+  row.listeners.pointerenter();
+  assert.deepEqual(opened, [], 'entering through the forecast cannot switch a visible preview');
+  overForecast = false;
+  row.listeners.pointerover({ target: title, relatedTarget: forecast });
+  t.mock.timers.tick(160);
+  assert.deepEqual(opened, ['codex'], 'moving from the forecast to the title restores hover');
+
+  activeKey = '';
+  row.listeners.pointerenter();
+  overForecast = true;
+  row.listeners.pointerover({ target: forecast, relatedTarget: title });
+  t.mock.timers.tick(160);
+  assert.deepEqual(opened, ['codex'], 'moving through the account to the forecast cancels the timer');
 });
 
 test('a spend-only account can open history without inventing a percentage or adding an icon', () => {
@@ -3249,4 +3811,193 @@ test('grouped MiniMax Code quota opens its own history but non-history subrows d
   assert.deepEqual(opened, ['code-history'], 'clicking the Code quota opens Code history');
   clickFrom(silentLane);
   assert.deepEqual(opened, ['code-history'], 'clicking a lane without history cannot open Code history');
+});
+
+
+test('Mistral renders both monthly allowances and an unmetered wallet, with independent visibility', () => {
+  const provider = normalizeLimitProvider({ provider: 'mistral', status: 'ok', source: 'web', windows: [
+    { kind: 'billing', label: 'Included API', usedPercent: 25, used: 5, limit: 20, currency: 'EUR' },
+    { kind: 'billing', label: 'Included Vibe Code', usedPercent: 50, used: 20, limit: 40, currency: 'EUR' },
+    { kind: 'billing', label: 'Balance', metric: 'credits', remaining: 13, currency: 'EUR' }
+  ] });
+  for (const showLimitUsed of [false, true]) {
+    const view = dockView({ showLimitUsed });
+    const card = view.renderProviderWindows(provider, '#FA520F');
+    assert.equal(card.children.length, 3);
+    assert.match(card.text, /Included API/);
+    assert.match(card.text, /Included Vibe Code/);
+    assert.ok(card.children.slice(0, 2).every((row) => row.classNames.has('limit-window-wide')));
+    assert.equal(card.children[0].find('limit-detail').text, showLimitUsed ? 'EUR 5.00 / EUR 20.00' : 'EUR 15.00 / EUR 20.00');
+    assert.equal(card.children[1].find('limit-detail').text, 'EUR 20.00 / EUR 40.00');
+    assert.match(card.text, showLimitUsed ? /25% used/ : /75% left/);
+    assert.match(card.text, /13/);
+    assert.equal(card.children[2].find('limit-meter'), null, 'wallet has no invented meter');
+    const items = view.limitProviderUsageItems([provider]);
+    assert.equal(items.length, 3);
+    for (const item of items) {
+      const hidden = dockView({ showLimitUsed, limitProviderHiddenItems: { mistral: [item.id] } });
+      assert.equal(hidden.renderProviderWindows(provider, '#FA520F').children.length, 2);
+    }
+  }
+});
+
+test('rail quota rings preserve the selected vendor color against either glass tint', () => {
+  const source = fs.readFileSync(path.join(root, 'src/electron/renderer/edgeDock/dock.js'), 'utf8');
+  const colors = source.slice(source.indexOf('function parseColor('), source.indexOf('function providerLabel('));
+  const renderCell = balancedCall(source, 'function providerCellNode(cell) {');
+  for (const [glass, selected] of [['21 21 21', '#060a19'], ['245 245 245', '#fafafa']]) {
+    const cell = vm.runInNewContext(`${colors}\n${renderCell}\nproviderCellNode({ provider: 'opencode', remainingPercent: 97 });`, {
+      document: { documentElement: {} },
+      getComputedStyle: () => ({ getPropertyValue: () => glass }),
+      state: {},
+      clientColors: { opencode: selected },
+      limitProviderBrandColor: (id) => ({ opencode: selected })[id],
+      presentation: { displayPercent: value => value, waitingSessionSummary: () => ({ count: 0 }) },
+      runningSessionSummary: () => ({ count: 0 }),
+      el: tag => new FakeElement(tag),
+      appearance: () => ({}),
+      markRoll: () => {},
+      displaySeverity: () => 'ok',
+      markNode: () => new FakeElement('span'),
+      ringNode: (_percent, color) => {
+        const ring = new FakeElement('span');
+        ring.style.setProperty('--ring-color', color);
+        return ring;
+      },
+      providerLabel: id => id
+    });
+    assert.equal(cell.children[0].style['--ring-color'], selected);
+  }
+});
+
+test('a provider awaiting its first reading keeps its name over a one-window ghost', () => {
+  const view = dockView();
+  const row = view.renderLimitProviderPending('codex', 'Codex', '#888888');
+  assert.ok(row.classList.contains('limit-row-pending'));
+  assert.equal(row.getAttribute('aria-busy'), 'true');
+  assert.deepEqual(row.textOf('limit-name-title'), ['Codex']);
+  assert.equal(row.find('limit-windows').getAttribute('aria-hidden'), 'true');
+  assert.deepEqual(view.limitRowShape(row), ['h'], 'never seen: one window');
+  assert.doesNotMatch(row.text, /synced|configured/i, 'a pending provider is not described as missing');
+});
+
+test('a pending provider redraws the layout its row had last time', () => {
+  const view = dockView();
+  const solo = view.renderLimitProviderPending('opencode', 'OpenCode', '#888888', ['hhw']);
+  assert.deepEqual(view.limitRowShape(solo), ['hhw']);
+  assert.equal(solo.querySelectorAll('.limit-meter').length, 3);
+
+  const group = view.renderLimitProviderPending('cursor', 'Cursor', '#888888', ['hh', 'n']);
+  assert.ok(group.classList.contains('limit-row-group'));
+  assert.deepEqual(group.textOf('limit-name-title'), ['Cursor'], 'one provider name over the account ghosts');
+  assert.deepEqual(view.limitRowShape(group), ['hh', 'n']);
+  assert.equal(group.querySelectorAll('.limit-meter').length, 2, 'a note line has no meter');
+});
+
+test('a row whose windows sit in quota groups keeps their pairing in its shape', () => {
+  const element = (className, ...children) => {
+    const node = new FakeElement('div');
+    node.className = className;
+    node.append(...children);
+    return node;
+  };
+  const group = () => element('limit-window-group', element('limit-window-group-title'),
+    element('limit-window-group-items', element('limit-window'), element('limit-window')));
+  const row = element('limit-row', element('limit-head'),
+    element('limit-windows limit-windows-antigravity-grouped', group(), group()));
+  assert.deepEqual(dockView().limitRowShape(row), ['hhhh']);
+});
+
+for (const shape of [null, 'hh', [], ['hx'], ['h'.repeat(9)], Array(7).fill('h'), [1]]) {
+  test(`a stored limit shape of ${JSON.stringify(shape)} falls back to one window`, () => {
+    const view = dockView();
+    assert.deepEqual(view.limitRowShape(view.renderLimitProviderPending('grok', 'Grok', '#888888', shape)), ['h']);
+  });
+}
+
+test('Codex credits render as a note row, appear on the visible usage items checklist, and hide cleanly', () => {
+  const record = {
+    provider: 'codex',
+    windows: [
+      { kind: 'session', label: 'Session', remainingPercent: 70 },
+      { kind: 'weekly', label: '', remainingPercent: 55 },
+      { kind: 'billing', label: 'Monthly', remainingPercent: 40 },
+      { kind: 'session', label: 'Spark', remainingPercent: 90, additional: true },
+      { kind: 'billing', metric: 'credits', label: 'Credits', remaining: 1250.5, currency: 'CREDITS', showMeter: false }
+    ],
+    resetCredits: { availableCount: 2, expirations: [new Date(Date.now() + 86_400_000).toISOString()] }
+  };
+
+  const items = dockView().limitProviderUsageItems([record]);
+  assert.deepEqual(items.map((item) => item.id), [
+    usageItems.limitWindowKey({ kind: 'session', label: 'Session' }),
+    usageItems.limitWindowKey({ kind: 'weekly', label: '' }),
+    usageItems.limitWindowKey({ kind: 'billing', label: 'Monthly' }),
+    usageItems.limitWindowKey({ kind: 'session', label: 'Spark', additional: true }),
+    'credits',
+    'resets'
+  ]);
+  assert.deepEqual(items.map((item) => item.label), ['Session', 'Weekly', 'Monthly', 'Spark', 'Credits', 'Resets']);
+
+  const card = dockView().renderProviderWindows(record, '#10A37F');
+  assert.deepEqual(windowTitles(card), ['Session', 'Weekly', 'Monthly', 'Spark', 'Credits', '2 resets']);
+  const creditsRow = [...card.walk()].find((node) => node.dataset.usageItem === 'credits');
+  assert.ok(creditsRow);
+  assert.equal(creditsRow.classNames.has('limit-window-note'), true);
+  assert.equal(creditsRow.find('limit-spend-summary').textContent, '1250.50');
+
+  const hiddenCard = dockView({ limitProviderHiddenItems: { codex: ['credits'] } })
+    .renderProviderWindows(record, '#10A37F');
+  assert.deepEqual(windowTitles(hiddenCard), ['Session', 'Weekly', 'Monthly', 'Spark', '2 resets']);
+
+  const zero = { ...record, windows: record.windows.map(window => window.metric === 'credits'
+    ? { ...window, remaining: 0 } : window) };
+  const zeroCard = dockView().renderProviderWindows(zero, '#10A37F');
+  assert.equal(zeroCard.find('limit-spend-summary').textContent, '0.00');
+  assert.equal(dockView().limitProviderUsageItems([zero]).some(item => item.id === 'credits'), true);
+
+  const withoutAdditional = dockView({ showCodexAdditionalLimits: false })
+    .renderProviderWindows(record, '#10A37F');
+  assert.deepEqual(windowTitles(withoutAdditional), ['Session', 'Weekly', 'Monthly', 'Credits', '2 resets']);
+
+  const unlimitedRecord = {
+    provider: 'codex',
+    windows: [
+      { kind: 'session', label: 'Session', remainingPercent: 80 },
+      { kind: 'billing', metric: 'credits', label: 'Credits', detail: 'Unlimited', currency: 'CREDITS', showMeter: false }
+    ]
+  };
+  const unlimitedCard = dockView().renderProviderWindows(unlimitedRecord, '#10A37F');
+  assert.deepEqual(windowTitles(unlimitedCard), ['Session', 'Credits']);
+  assert.equal(unlimitedCard.find('limit-spend-summary').textContent, 'Unlimited');
+  assert.deepEqual(dockView().limitProviderUsageItems([unlimitedRecord]).map((item) => item.id), [
+    usageItems.limitWindowKey({ kind: 'session', label: 'Session' }),
+    'credits'
+  ]);
+});
+
+test('Limits and the dock card title a sole third-party account by name, including after hiding its siblings', () => {
+  const row = (accountName, adapterId = 'custom', extra = {}) => ({
+    provider: 'thirdparty', adapterId, accountKey: `key-${accountName}`, accountName, accountLabel: accountName,
+    planLabel: 'Custom', status: 'ok',
+    windows: [{ kind: 'billing', metric: 'credits', label: 'Balance', remaining: 45.99, currency: 'CNY', showMeter: false }], ...extra
+  });
+  const view = dockView();
+  const solo = (provider) => view.renderLimitProviderSolo('thirdparty', 'Third-party APIs', provider, '#8090A6');
+  assert.deepEqual(solo(row('Kimi')).textOf('limit-name-title'), ['Kimi']);
+  assert.deepEqual(solo(row('Kimi')).textOf('limit-plan'), ['Custom']);
+  assert.deepEqual(solo(row('work', 'newapi-account')).textOf('limit-name-title'), ['Third-party APIs']);
+  assert.deepEqual(solo(row('work', 'newapi-account', { accountDisplayName: 'Relay' })).textOf('limit-name-title'), ['Relay']);
+  assert.deepEqual(solo({ provider: 'thirdparty', status: 'unavailable', windows: [] }).textOf('limit-name-title'), ['Third-party APIs']);
+
+  const card = (hiddenAccounts) => {
+    const [cell] = buildEdgeDockCells({ limits: { providers: [row('Kimi'), row('DeepSeek')] } },
+      { items: [{ type: 'limit', provider: 'thirdparty', hiddenAccounts }] });
+    const records = cell.accounts.map((account) => account.record);
+    return (records.length > 1
+      ? view.renderLimitProviderGroup('thirdparty', 'Third-party APIs', records, '#8090A6')
+      : solo(records[0])).textOf('limit-name-title');
+  };
+  assert.deepEqual(card([]), ['Third-party APIs', 'Kimi', 'DeepSeek']);
+  assert.deepEqual(card(['key-Kimi']), ['DeepSeek']);
 });

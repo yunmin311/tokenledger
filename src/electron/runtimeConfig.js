@@ -11,7 +11,9 @@ const { normalizeSyncUploadIntervalMs } = require('../shared/syncUploadInterval'
 const { normalizeCustomScanPaths } = require('../shared/customScanPaths');
 const { limitProviderSettingKeys } = require('../shared/limits/accounts');
 const { normalizeCursorAccountIds } = require('../shared/providers/cursor/account');
+const { normalizeAntigravityQuotaSource } = require('../shared/providers/antigravity/quotaSource');
 const { limitsAccountConfig } = require('./limits/accountSettings');
+const { networkProxySource } = require('./networkProxy');
 
 const DEFAULT_ALL_TIME_SINCE = '2024-01-01';
 
@@ -22,12 +24,14 @@ const MODE_STRUCTURAL_KEYS = Object.freeze([
   'hubUrl',
   'secret',
   'hubHostPort',
+  'hubHostHttpsUrl',
   'hubHostSecret',
   'deviceId'
 ]);
 const USAGE_STRUCTURAL_KEYS = Object.freeze([
   'clients',
   'codexDotsEnabled',
+  'codexCloudEnabled',
   'customScanPaths',
   'allTimeSince',
   'collectionIntervalMs',
@@ -44,6 +48,9 @@ const USAGE_STRUCTURAL_KEYS = Object.freeze([
 const USAGE_CONFIG_FINGERPRINT_KEYS = Object.freeze([
   'clients',
   'codexDotsEnabled',
+  'codexCloudEnabled',
+  'nativeRangesEnabled', 'dailySessionSyncEnabled',
+  'weekStartsOn',
   'customScanPaths',
   'allTimeSince',
   'intervalMs',
@@ -64,8 +71,10 @@ const LIMITS_RECONFIGURE_KEYS = Object.freeze([
   'limitsRefreshMode',
   'limitsRefreshMs',
   'cursorDisabledAccountIds',
+  'cursorManualAccountIds',
   'opencodeLocalLimitsEnabled',
-  'claudeCliFallbackEnabled'
+  'claudeCliFallbackEnabled',
+  'antigravityQuotaSource'
 ]);
 const SINK_STRUCTURAL_KEYS = Object.freeze(['syncUploadIntervalMs']);
 // Derived from the account declarations: every watched field plus a
@@ -98,6 +107,7 @@ function usageConfigFromSettings(settings = {}, context = {}) {
   return {
     clients: clientsCsvForSetting(settings.clients),
     codexDotsEnabled: settings.codexDotsEnabled === true,
+    codexCloudEnabled: settings.codexCloudEnabled === true,
     codexDotsVisible: settings.codexDotsVisible !== false,
     customScanPaths: normalizeCustomScanPaths(settings.customScanPaths),
     allTimeSince: normalizeAllTimeSince(settings.allTimeSince),
@@ -116,7 +126,6 @@ function usageConfigFromSettings(settings = {}, context = {}) {
     dailyHistoryArchiveEnabled: settings.sessionUsageArchiveEnabled !== false,
     dailyHistoryArchiveWriteEnabled: context.dailyHistoryArchiveWriteEnabled,
     projectsEnabled: settings.projectsEnabled !== false,
-    reasonixNativeSessionsEnabled: context.reasonixNativeSessionsEnabled === true,
     historyIntervalMs: context.historyIntervalMs ?? settings.historyIntervalMs,
     watchEnabled: context.watchEnabled,
     // Deliberately passed through as a tri-state rather than coerced: undefined
@@ -126,11 +135,15 @@ function usageConfigFromSettings(settings = {}, context = {}) {
     watchTriggersCollection: context.watchTriggersCollection !== false,
     intervalRequiresActivity: Boolean(context.intervalRequiresActivity),
     watchDebounceMs: Number(context.watchDebounceMs || 1500),
-    wslScanEnabled: settings.wslScanEnabled !== false,
+    deferAntigravityStartupSync: context.deferAntigravityStartupSync === true,
+    wslScanEnabled: settings.wslScanEnabled === true,
     // The widget opts in: a 9P WSL walk must not sit inside its single-flight
     // tick. Headless agents keep the original in-tick behavior unless they pass
     // the flag themselves.
     wslBackgroundRefresh: context.wslBackgroundRefresh === true,
+    nativeRangesEnabled: context.nativeRangesEnabled === true,
+    dailySessionSyncEnabled: context.dailySessionSyncEnabled === true,
+    ...(Number.isInteger(context.weekStartsOn) ? { weekStartsOn: context.weekStartsOn } : {}),
     onError: context.onError,
     logger: context.logger
   };
@@ -153,12 +166,17 @@ function limitsConfigFromSettings(settings = {}, context = {}) {
     limitsRefreshMs: normalizeLimitsRefreshMs(settings.limitsRefreshMs),
     claudePrepaidBalanceEnabled: settings.claudePrepaidBalanceEnabled !== false,
     claudeCliFallbackEnabled: settings.claudeCliFallbackEnabled !== false,
+    antigravityQuotaSource: normalizeAntigravityQuotaSource(settings.antigravityQuotaSource),
     opencodeLocalLimitsEnabled: settings.opencodeLocalLimitsEnabled === true,
     opencodeAmbientEnabled: settings.opencodeAmbientEnabled !== false,
     // Every declared account field: settings lane, declared env fallbacks,
     // declared default. The workbuddy fields below stay hand-written because
     // the desktop session rewrites their lanes entirely.
     ...limitsAccountConfig(settings, context),
+    // Ownership metadata belongs to the desktop account lifecycle, not a
+    // renderer-editable credential field. Missing metadata preserves headless use.
+    cursorManualAccountIds: Array.isArray(settings.cursorManualAccountIds)
+      ? normalizeCursorAccountIds(settings.cursorManualAccountIds) : undefined,
     workbuddyLocalSessions: context.workbuddyDesktopSessionEnabled === true && Array.isArray(context.workbuddyLocalSessions)
       ? context.workbuddyLocalSessions
       : undefined,
@@ -220,7 +238,9 @@ function diagnosticConfigurationFromSettings(settings = {}, context = {}) {
       context.syncUploadIntervalMs ?? settings.syncUploadIntervalMs
     ),
     limitsRefreshMode: limits.limitsRefreshMode,
-    limitsRefreshMs: limits.limitsRefreshMs
+    limitsRefreshMs: limits.limitsRefreshMs,
+    networkProxySource: networkProxySource(settings, context.limits?.env),
+    claudeCliFallbackEnabled: limits.claudeCliFallbackEnabled
   };
 }
 
@@ -236,10 +256,12 @@ function classifySettingsChange(previous = {}, next = {}) {
   const limitScopes = [];
   for (const [provider, keys] of Object.entries(LIMIT_PROVIDER_SETTING_KEYS)) {
     if (!changedAny(previous, next, keys)) continue;
-    // A fallback preference does not change account identity. Keep last-good
-    // readings if the ensuing OAuth-only refresh fails transiently.
-    const preserveReadings = provider === 'claude'
-      && !changedAny(previous, next, keys.filter((key) => key !== 'claudeCliFallbackEnabled'));
+    // A source preference does not change OAuth account identity. Antigravity
+    // separately retires the rows excluded by the new source preference.
+    const sourcePreference = provider === 'claude' ? 'claudeCliFallbackEnabled'
+      : provider === 'antigravity' ? 'antigravityQuotaSource' : '';
+    const preserveReadings = sourcePreference
+      && !changedAny(previous, next, keys.filter((key) => key !== sourcePreference));
     limitScopes.push({ provider, ...(preserveReadings ? { preserveReadings: true } : {}) });
   }
   return {

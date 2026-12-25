@@ -67,7 +67,7 @@ test('opencodeEntries aggregates assistant messages by time and session+model', 
     assistant('s3', at(10), 'm3', { input: 9 }),
     { session_id: 's1', type: 'user', time_created: at(0, 11), data: '{"tokens":{"input":999}}' }
   ]);
-  const today = opencodeEntries({ flags: ['--today'], clients: 'opencode', now: NOW, home, sqlite });
+  const today = opencodeEntries({ flags: ['--today'], clients: 'opencode', now: NOW, home, wslHomes: [], sqlite });
   assert.equal(today.length, 2);
   const m1 = today.find((e) => e.model === 'm1');
   assert.equal(m1.sessionId, 's1');
@@ -82,11 +82,11 @@ test('opencodeEntries aggregates assistant messages by time and session+model', 
 
 test('yesterday messages are filled under a prior-day window', { skip: !sqlite }, () => {
   const home = makeHome([assistant('syest', at(1, 21), 'm', { input: 700, output: 70 })]);
-  const yest = opencodeEntries({ flags: ['--today'], clients: 'opencode', now: at(1, 23), home, sqlite });
+  const yest = opencodeEntries({ flags: ['--today'], clients: 'opencode', now: at(1, 23), home, wslHomes: [], sqlite });
   assert.equal(yest.length, 1);
   assert.equal(yest[0].sessionId, 'syest');
   assert.equal(yest[0].input, 700);
-  const since2 = opencodeEntries({ flags: ['--since', '2'], clients: 'opencode', now: NOW, home, sqlite });
+  const since2 = opencodeEntries({ flags: ['--since', '2'], clients: 'opencode', now: NOW, home, wslHomes: [], sqlite });
   assert.equal(since2.length, 1);
 });
 
@@ -96,7 +96,7 @@ test('mergeOpenCodeEntries skips sessions tokscale already reported', { skip: !s
     assistant('smissing', at(0, 12), 'm', { input: 200, output: 20 })
   ]);
   const result = { entries: [{ client: 'opencode', sessionId: 'snative', input: 100, output: 10 }] };
-  const merged = mergeOpenCodeEntries(result, { flags: ['--today'], clients: 'opencode', home, now: NOW, sqlite });
+  const merged = mergeOpenCodeEntries(result, { flags: ['--today'], clients: 'opencode', home, now: NOW, wslHomes: [], sqlite });
   assert.equal(merged.entries.length, 2);
   assert.deepEqual(merged.entries.map((e) => e.sessionId).sort(), ['smissing', 'snative']);
 });
@@ -104,15 +104,15 @@ test('mergeOpenCodeEntries skips sessions tokscale already reported', { skip: !s
 test('mergeOpenCodeEntries leaves result untouched when not requested or --home', { skip: !sqlite }, () => {
   const home = makeHome([assistant('s1', at(0), 'm', { input: 100 })]);
   const result = { entries: [] };
-  assert.equal(mergeOpenCodeEntries(result, { flags: ['--today'], clients: 'claude', home, sqlite }), result);
+  assert.equal(mergeOpenCodeEntries(result, { flags: ['--today'], clients: 'claude', home, wslHomes: [], sqlite }), result);
   assert.equal(mergeOpenCodeEntries(result, { flags: ['--today', '--home'], clients: 'opencode', home, sqlite }), result);
 });
 
 test('missing database degrades to no supplement', { skip: !sqlite }, () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-empty-'));
-  assert.deepEqual(opencodeEntries({ flags: ['--today'], clients: 'opencode', now: NOW, home, sqlite }), []);
+  assert.deepEqual(opencodeEntries({ flags: ['--today'], clients: 'opencode', now: NOW, home, wslHomes: [], sqlite }), []);
   const result = { entries: [] };
-  assert.equal(mergeOpenCodeEntries(result, { flags: ['--today'], clients: 'opencode', home, sqlite }), result);
+  assert.equal(mergeOpenCodeEntries(result, { flags: ['--today'], clients: 'opencode', home, wslHomes: [], sqlite }), result);
 });
 
 test('WSL home rows are merged with host rows', { skip: !sqlite }, () => {

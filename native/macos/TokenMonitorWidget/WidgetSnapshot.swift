@@ -329,20 +329,23 @@ struct WidgetVendorStyle: Decodable, Equatable {
     let color: String?
     let ink: Bool
     let icon: String?
+    let modelIcon: String?
 
-    init(color: String? = nil, ink: Bool = false, icon: String? = nil) {
+    init(color: String? = nil, ink: Bool = false, icon: String? = nil, modelIcon: String? = nil) {
         self.color = color
         self.ink = ink
         self.icon = icon
+        self.modelIcon = modelIcon
     }
 
-    private enum CodingKeys: String, CodingKey { case color, ink, icon }
+    private enum CodingKeys: String, CodingKey { case color, ink, icon, modelIcon }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         color = c.optionalString(.color)
         ink = (try? c.decodeIfPresent(Bool.self, forKey: .ink)) ?? false
         icon = c.optionalString(.icon)
+        modelIcon = c.optionalString(.modelIcon)
     }
 }
 
@@ -364,8 +367,9 @@ struct WidgetVendorPalette: Equatable {
         return .hex(style?.color ?? styles["default"]?.color ?? "#6AB4F0")
     }
 
-    func iconName(for vendorID: String) -> String {
-        styles[vendorID.lowercased()]?.icon ?? vendorID.lowercased()
+    func iconName(for vendorID: String, model: Bool = false) -> String {
+        let style = styles[vendorID.lowercased()]
+        return (model ? style?.modelIcon : nil) ?? style?.icon ?? vendorID.lowercased()
     }
 }
 

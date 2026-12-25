@@ -69,29 +69,36 @@ test('saving the title preference immediately republishes Today and Home data fr
   const projectionEnd = source.indexOf('\nconst allTimeSessionsCache', projectionStart);
   const refreshStart = source.indexOf('function refreshLimitStatsPresentation(');
   const refreshEnd = source.indexOf('\nfunction sendMimoAccountsPush(', refreshStart);
-  const updateStart = source.indexOf('    pushSettingsToRenderer();\n    if (settings.sessionTitlesEnabled');
-  const updateEnd = source.indexOf('    return settingsForRenderer();', updateStart);
+  const presentationPushStart = source.indexOf('function sendStatsPresentationToRenderer(');
+  const presentationPushEnd = source.indexOf('\nfunction refreshLimitStatsPresentation(', presentationPushStart);
   assert.ok(projectionStart >= 0 && projectionEnd > projectionStart);
   assert.ok(refreshStart >= 0 && refreshEnd > refreshStart);
-  assert.ok(updateStart >= 0 && updateEnd > updateStart);
   const events = [];
   const noop = () => {};
   let adopted;
   const original = { periods: { today: { sessions: { 'codex:s': session() } }, month: { sessions: {} } } };
   const context = {
     settings: { sessionTitlesEnabled: false }, previousSettingsState: { sessionTitlesEnabled: true },
-    latestStats: original, mode: 'local', ...modelAliases, ...deviceSources, withoutSessionTitleStats,
+    latestStats: original, latestStatsSource: { generation: 1, identity: 'local' },
+    hubModeGeneration: 1, currentHubStatsIdentity: () => 'local',
+    dashboardStatsPushWanted: () => false, mode: 'local', ...modelAliases, ...deviceSources, withoutSessionTitleStats,
     presentationCache: createStatsPresentationCache(), syncProvenanceActive: () => false,
     projectLimitStatsForDisplay: value => value,
     migrateCodexAdditionalLimits: noop, scheduleMacWidgetSnapshot: noop, captureMacWidgetProducerOwner: noop, pluginRuntime: null,
-    repaintDockSurfaces: noop, updateTrayDisplay: noop,
-    rendererSnapshots: { stamp: (_raw, value) => value }, rendererStats: value => value,
+    repaintDockSurfaces: noop, updateTrayDisplay: noop, fixedRangeReads: { clear: noop },
+    ...require('../../src/electron/settings/publication.mts'),
+    ...require('../../src/electron/statsDelivery.mts'),
+    rendererSnapshots: require('../../src/electron/statsPublisher').createRendererSnapshots({ source: () => 1 }),
+    lastRendererStatsFingerprint: null,
+    mainWindowStatsPushWanted: () => true,
     pushSettingsToRenderer() { events.push('settings'); },
     mainWindow: { isDestroyed: () => false, webContents: { send(_channel, payload) {
       events.push('stats'); adopted = payload.data.stats;
     } } }
   };
-  vm.runInNewContext(`${source.slice(projectionStart, projectionEnd)}\n${source.slice(refreshStart, refreshEnd)}\nfunction saveDisplayPreference() {${source.slice(updateStart, updateEnd)}}`, context);
+  const sourceGuard = source.slice(source.indexOf('function latestStatsMatchCurrentSource('), source.indexOf('// Two options'));
+  const deliver = source.slice(source.indexOf('function deliverStatsPush('), source.indexOf('function dashboardStatsPushWanted('));
+  vm.runInNewContext(`${deliver}\n${sourceGuard}\n${source.slice(projectionStart, projectionEnd)}\n${source.slice(presentationPushStart, presentationPushEnd)}\n${source.slice(refreshStart, refreshEnd)}\nfunction saveDisplayPreference() { publishSettingsChange(planSettingsPublication(previousSettingsState, settings, {})); }`, context);
   for (const enabled of [false, true]) {
     context.previousSettingsState = { sessionTitlesEnabled: !enabled };
     context.settings = { sessionTitlesEnabled: enabled };

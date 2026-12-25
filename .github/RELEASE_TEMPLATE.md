@@ -4,26 +4,37 @@
 
 <!-- app-update-notes:en:start -->
 ### Added
-- **OpenDesign quota:** Supports five-hour and weekly subscription quotas for the current workspace, with manual Cookie setup. (#1366)
-- **Service status:** Adds OpenCode, Factory Droid, Kimi, Copilot, Zed, Devin, and separate MiniMax China and International status pages. (#1370)
+
+- The Dashboard now has a **yearly recap** that plays your year of AI usage as one continuous animation, from tokens and cost to your top tools, models and projects. It ends with a card you can save or copy as a PNG. (#2197, #2275)
+- From December 15 to January 31, the widget invites you to watch your **yearly recap** once there is enough usage to show. Choose **Later** to keep it as a card on Home, or open it from the tray menu. (#2272)
+- **LongCat** models now have their own icon and color. (#2226)
 
 ### Improved
-- **Multi-device sync:** Reduces repeated uploads of unchanged usage. Update both the sending device and Hub for delta uploads. (#1374)
-- **Quota history placement:** Opens cards toward the display interior when space permits. (#1368)
+
+- On **macOS**, Token Monitor uses less CPU in the background when your AI tools have thousands of session folders. (#2238)
+- On **Windows**, keeping up with session changes uses less CPU, especially with many **Antigravity CLI** conversations. (#2263)
+- Session information updates faster when **Claude Code** or **Codex** transcripts, or the **OpenCode** database, are very large. (#2249, #2250, #2252)
+- The running and waiting indicators in **Edge Dock** use less CPU and GPU. (#2260)
+- The **Gemini CLI** icon matches the style of other tools, and its usage bars are easier to see on dark themes. (#2242)
 
 ### Fixed
-- **Windows quota history:** Fixes cards failing to open when hovering over or clicking an account. (#1368)
-- **Windows history appearance:** Follows the main window’s Acrylic/Accent Blur and Glass Backdrop settings. (#1368)
-- **Codex usage in Dots:** Avoids restoring idle historical threads merely to collect usage. (#1377)
-- **Service status refresh:** Re-enabling a provider checks its status immediately, including in Manual mode. (#1379)
+
+- On **Windows** displays with fractional scaling, the widget, Dashboard and tray popover no longer grow after being reopened or after restarting the app. (#2277)
+- With Hub sync, sessions and projects for **This week**, **Last 7 days** and **Last 30 days** stay available after midnight while another device is asleep. (#2267)
+- Syncing a device with a very large number of sessions this month now keeps its daily input, cache and output breakdown for the last 30 days. (#2256)
+- **WorkBuddy** quotas count used-up credit packages until they expire, so the remaining percentage no longer jumps up when a package runs out. (#2273)
+- **WorkBuddy** and **CodeBuddy** sessions stay marked as running between tool steps, and finished subagents no longer appear to be running for up to 10 minutes. (#2274)
+- **Volcengine** shows as linked in Settings when either Coding Plan or Agent Plan works with the same access key. (#2262)
 <!-- app-update-notes:en:end -->
 ## Download
 
-- **macOS Apple Silicon** — [Token-Monitor-0.87.0-arm64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0-arm64.dmg)
-- **macOS Intel** — [Token-Monitor-0.87.0-x64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0-x64.dmg)
-- **Windows Installer** — [Token-Monitor-Setup-0.87.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-Setup-0.87.0.exe) (recommended)
-- **Windows Portable** — [Token-Monitor-0.87.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0.exe) (no install required)
-- **Linux x64** — [Token-Monitor-0.87.0.AppImage](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0.AppImage)
+> [!NOTE]
+> **Windows:** this release is temporarily not code-signed. Updating from within the app works as usual. For a new install, Microsoft Defender SmartScreen may show "Windows protected your PC". Select **More info**, then **Run anyway**.
+
+- **macOS Apple Silicon** — [Token-Monitor-0.114.0-arm64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0-arm64.dmg)
+- **macOS Intel** — [Token-Monitor-0.114.0-x64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0-x64.dmg)
+- **Windows Installer** — [Token-Monitor-Setup-0.114.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-Setup-0.114.0.exe)
+- **Linux x64** — [Token-Monitor-0.114.0.AppImage](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0.AppImage)
 
 <details>
 <summary><strong>First launch and other notes</strong></summary>
@@ -32,7 +43,7 @@
 
 **macOS:** the app is Developer ID-signed and notarized by Apple. Open the `.dmg`, then drag Token Monitor to Applications.
 
-**Windows:** both executables are signed ([how to verify](https://github.com/Javis603/token-monitor/blob/main/docs/code-signing.md#verify-a-download)).
+**Windows:** run the installer. If "Windows protected your PC" appears, see the note above.
 
 **Linux:** mark the AppImage executable, then run it:
 
@@ -47,7 +58,7 @@ Other platforms are not pre-built — run from source per the [README](https://g
 
 ### tokscale dependency
 
-Tokscale is bundled with this app and updated through Token Monitor releases. See **Settings → Advanced → Tokscale** for the version and fork build identifier. Tokscale is MIT, open-source: https://github.com/junhoyeo/tokscale
+Tokscale is bundled with this app and updated through Token Monitor releases. See **Settings → General → Advanced → Tokscale** for the version and fork build identifier. Tokscale is MIT, open-source: https://github.com/junhoyeo/tokscale
 
 </details>
 
@@ -59,27 +70,38 @@ Tokscale is bundled with this app and updated through Token Monitor releases. Se
 
 <!-- app-update-notes:zh:start -->
 ### 新增
-- **OpenDesign 额度：** 支持当前工作区的五小时和每周订阅额度，需手动配置 Cookie。 （#1366）
-- **服务状态：** 新增 OpenCode、Factory Droid、Kimi、Copilot、Zed、Devin，以及 MiniMax 国内和国际站的独立状态页面。 （#1370）
+
+- 仪表板新增**年度回顾**，用一段连贯的动画带你看完一年的 AI 用量，从 Token 和费用，到最常用的工具、模型和项目。最后会生成一张卡片，可保存或复制为 PNG。 （#2197、#2275）
+- 12 月 15 日至 1 月 31 日期间，只要用量记录足够，主窗口就会邀请你观看**年度回顾**。选择**稍后**会在主页保留一张卡片，也可以从托盘菜单打开。 （#2272）
+- **LongCat** 模型现在有专属的图标和颜色。 （#2226）
 
 ### 改进
-- **多设备同步：** 减少未变化用量的重复上传。增量上传需同时更新发送设备与 Hub。 （#1374）
-- **额度历史位置：** 空间允许时，卡片朝屏幕内侧展开。 （#1368）
+
+- 在 **macOS** 上，AI 工具积累了数千个会话文件夹时，Token Monitor 在后台占用的 CPU 更少。 （#2238）
+- 在 **Windows** 上，跟踪会话变化时占用的 CPU 更少，**Antigravity CLI** 对话较多时尤其明显。 （#2263）
+- **Claude Code**、**Codex** 的会话记录或 **OpenCode** 的数据库很大时，会话信息更新得更快。 （#2249、#2250、#2252）
+- **侧边栏**的运行中和等待中指示动画占用的 CPU 和 GPU 更少。 （#2260）
+- **Gemini CLI** 的图标与其他工具风格一致，用量条在深色主题下也更清楚。 （#2242）
 
 ### 修复
-- **Windows 额度历史：** 修复悬停或点击账户时卡片可能无法打开的问题。 （#1368）
-- **Windows 历史卡片外观：** 跟随主窗口的 Acrylic/Accent Blur 和“玻璃背景”设置。 （#1368）
-- **Dots 中的 Codex 用量：** 不再仅为采集用量而恢复空闲的历史线程。 （#1377）
-- **服务状态刷新：** 重新启用服务商后立即检查状态，手动刷新模式下也会生效。 （#1379）
+
+- 在使用非整数缩放的 **Windows** 屏幕上，重新打开窗口或重启应用后，主窗口、仪表板和托盘弹窗不会再越变越大。 （#2277）
+- 使用 Hub 同步时，即使有设备在休眠，过了午夜仍可查看**本周**、**最近 7 天**和**最近 30 天**的会话与项目。 （#2267）
+- 本月会话数量很多的设备在同步后，会保留最近 30 天每日的输入、缓存和输出明细。 （#2256）
+- **WorkBuddy** 额度会计入已用完但尚未过期的积分包，某个积分包用完时，剩余百分比不会再突然回升。 （#2273）
+- **WorkBuddy** 和 **CodeBuddy** 会话在工具步骤之间会保持运行中状态，已结束的子代理也不会再继续显示为运行中长达 10 分钟。 （#2274）
+- Coding Plan 和 Agent Plan 使用同一访问密钥时，只要其中一个可用，**Volcengine** 就会在设置中显示为已连接。 （#2262）
 <!-- app-update-notes:zh:end -->
 
 ## 下载
 
-- **macOS Apple Silicon** — [Token-Monitor-0.87.0-arm64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0-arm64.dmg)
-- **macOS Intel** — [Token-Monitor-0.87.0-x64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0-x64.dmg)
-- **Windows 安装版** — [Token-Monitor-Setup-0.87.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-Setup-0.87.0.exe)（推荐）
-- **Windows 便携版** — [Token-Monitor-0.87.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0.exe)（免安装）
-- **Linux x64** — [Token-Monitor-0.87.0.AppImage](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0.AppImage)
+> [!NOTE]
+> **Windows：** 本版本暂未进行代码签名。应用内更新不受影响。新安装时，Microsoft Defender SmartScreen 可能显示“Windows 已保护你的电脑”，请点击**更多信息**，再点击**仍要运行**。
+
+- **macOS Apple Silicon** — [Token-Monitor-0.114.0-arm64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0-arm64.dmg)
+- **macOS Intel** — [Token-Monitor-0.114.0-x64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0-x64.dmg)
+- **Windows 安装版** — [Token-Monitor-Setup-0.114.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-Setup-0.114.0.exe)
+- **Linux x64** — [Token-Monitor-0.114.0.AppImage](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0.AppImage)
 
 <details>
 <summary><strong>首次启动与其他说明</strong></summary>
@@ -88,7 +110,7 @@ Tokscale is bundled with this app and updated through Token Monitor releases. Se
 
 **macOS：** 应用已使用 Developer ID 签名并通过 Apple 公证。打开 `.dmg`，然后把 Token Monitor 拖到 Applications。
 
-**Windows：** 两个可执行文件均已签名（[查看验证方法](https://github.com/Javis603/token-monitor/blob/main/docs/code-signing.md#verify-a-download)）。
+**Windows：** 运行安装程序即可。如出现“Windows 已保护你的电脑”，请参考上方说明。
 
 **Linux：** 先给 AppImage 执行权限，然后运行：
 
@@ -103,18 +125,11 @@ chmod +x Token-Monitor-*.AppImage
 
 ### tokscale 依赖
 
-Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你可以在 **设置 → 高级 → Tokscale** 查看版本和 fork 构建标识。Tokscale 是 MIT 开源项目：https://github.com/junhoyeo/tokscale
+Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你可以在 **设置 → 常规 → 高级 → Tokscale** 查看版本和 fork 构建标识。Tokscale 是 MIT 开源项目：https://github.com/junhoyeo/tokscale
 
 </details>
 
 ---
-
-<details>
-<summary><strong>Full Changelog:</strong> <a href="https://github.com/Javis603/token-monitor/compare/v0.86.0...v0.87.0">v0.86.0...v0.87.0</a></summary>
-
-<!-- github-generated-release-notes -->
-
-</details>
 
 <details>
 <summary>繁體中文 · 한국어 · 日本語</summary>
@@ -128,27 +143,37 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 
 <!-- app-update-notes:zh-TW:start -->
 ### 新增
-- **OpenDesign 額度：** 支援目前工作區的五小時及每週訂閱額度，需手動設定 Cookie。 （#1366）
-- **服務狀態：** 新增 OpenCode、Factory Droid、Kimi、Copilot、Zed、Devin，以及 MiniMax 中國站與國際站的獨立狀態頁面。 （#1370）
+
+- 儀表板新增**年度回顧**，用一段連貫的動畫帶你看完一年的 AI 用量，從 Token 與費用，到最常用的工具、模型與專案。最後會產生一張卡片，可儲存或複製為 PNG。 （#2197、#2275）
+- 12 月 15 日至 1 月 31 日期間，只要用量紀錄足夠，主視窗就會邀請你觀看**年度回顧**。選擇**稍後**會在主頁保留一張卡片，也可以從系統匣或選單列的選單開啟。 （#2272）
+- **LongCat** 模型現在有專屬的圖示與顏色。 （#2226）
 
 ### 改進
-- **多裝置同步：** 減少未變動用量的重複上傳。增量上傳需同時更新傳送裝置與 Hub。 （#1374）
-- **額度歷史位置：** 空間允許時，卡片朝螢幕內側展開。 （#1368）
+
+- 在 **macOS** 上，AI 工具累積了數千個會話資料夾時，Token Monitor 在背景占用的 CPU 更少。 （#2238）
+- 在 **Windows** 上，追蹤會話變化時占用的 CPU 更少，**Antigravity CLI** 對話較多時尤其明顯。 （#2263）
+- **Claude Code**、**Codex** 的會話紀錄或 **OpenCode** 的資料庫很大時，會話資訊更新得更快。 （#2249、#2250、#2252）
+- **側邊欄**的執行中與等待中指示動畫占用的 CPU 與 GPU 更少。 （#2260）
+- **Gemini CLI** 的圖示與其他工具風格一致，用量條在深色主題下也更清楚。 （#2242）
 
 ### 修復
-- **Windows 額度歷史：** 修復將游標停留在帳戶上或點擊帳戶時，卡片可能無法開啟的問題。 （#1368）
-- **Windows 歷史卡片外觀：** 跟隨主視窗的 Acrylic/Accent Blur 與「玻璃背景」設定。 （#1368）
-- **Dots 中的 Codex 用量：** 不再僅為收集用量而恢復閒置的歷史執行緒。 （#1377）
-- **服務狀態更新：** 重新啟用服務商後立即檢查狀態，手動更新模式下亦會生效。 （#1379）
+
+- 在使用非整數縮放的 **Windows** 螢幕上，重新開啟視窗或重新啟動應用程式後，主視窗、儀表板與系統匣彈出視窗不會再越變越大。 （#2277）
+- 使用 Hub 同步時，即使有裝置正在休眠，過了午夜仍可查看**本星期**、**最近 7 日**與**最近 30 日**的會話與專案。 （#2267）
+- 本月會話數量很多的裝置在同步後，會保留最近 30 日每日的輸入、快取與輸出明細。 （#2256）
+- **WorkBuddy** 額度會計入已用完但尚未到期的點數包，某個點數包用完時，剩餘百分比不會再突然回升。 （#2273）
+- **WorkBuddy** 與 **CodeBuddy** 會話在工具步驟之間會保持執行中狀態，已結束的子代理也不會再持續顯示為執行中長達 10 分鐘。 （#2274）
+- Coding Plan 與 Agent Plan 使用同一組存取金鑰時，只要其中一個可用，**Volcengine** 就會在設定中顯示為已連線。 （#2262）
 <!-- app-update-notes:zh-TW:end -->
 
 ## 下載
 
-- **macOS Apple Silicon** — [Token-Monitor-0.87.0-arm64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0-arm64.dmg)
-- **macOS Intel** — [Token-Monitor-0.87.0-x64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0-x64.dmg)
-- **Windows 安裝版** — [Token-Monitor-Setup-0.87.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-Setup-0.87.0.exe)（推薦）
-- **Windows 便攜版** — [Token-Monitor-0.87.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0.exe)（免安裝）
-- **Linux x64** — [Token-Monitor-0.87.0.AppImage](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0.AppImage)
+> **Windows：** 本版本暫未進行程式碼簽章。應用程式內更新不受影響。新安裝時，Microsoft Defender SmartScreen 可能顯示「Windows 已保護您的電腦」，請點選**其他資訊**，再點選**仍要執行**。
+
+- **macOS Apple Silicon** — [Token-Monitor-0.114.0-arm64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0-arm64.dmg)
+- **macOS Intel** — [Token-Monitor-0.114.0-x64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0-x64.dmg)
+- **Windows 安裝版** — [Token-Monitor-Setup-0.114.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-Setup-0.114.0.exe)
+- **Linux x64** — [Token-Monitor-0.114.0.AppImage](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0.AppImage)
 
 </details>
 
@@ -161,27 +186,37 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 
 <!-- app-update-notes:ko:start -->
 ### 추가
-- **OpenDesign 할당량:** Cookie를 직접 설정하면 현재 워크스페이스의 5시간 및 주간 구독 할당량을 확인할 수 있습니다. (#1366)
-- **서비스 상태:** OpenCode, Factory Droid, Kimi, Copilot, Zed, Devin과 MiniMax 중국·국제 서비스의 개별 상태 페이지를 지원합니다. (#1370)
+
+- 대시보드에 한 해의 AI 사용량을 하나로 이어지는 애니메이션으로 돌아보는 **연간 회고**를 추가했습니다. 토큰과 비용부터 가장 많이 쓴 도구, 모델, 프로젝트까지 보여 주며, 마지막 카드는 PNG로 저장하거나 복사할 수 있습니다. (#2197, #2275)
+- 12월 15일부터 1월 31일까지 사용 기록이 충분하면 위젯에서 **연간 회고**를 안내합니다. **나중에**를 선택하면 홈에 카드로 남고, 트레이 메뉴에서도 열 수 있습니다. (#2272)
+- **LongCat** 모델에 전용 아이콘과 색상이 표시됩니다. (#2226)
 
 ### 개선
-- **다중 기기 동기화:** 변경되지 않은 사용량의 반복 업로드를 줄였습니다. 변경분만 업로드하려면 전송 기기와 Hub를 모두 업데이트해야 합니다. (#1374)
-- **할당량 기록 위치:** 공간이 있으면 카드가 화면 안쪽으로 열립니다. (#1368)
+
+- **macOS**에서 AI 도구의 세션 폴더가 수천 개일 때 Token Monitor의 백그라운드 CPU 사용량을 줄였습니다. (#2238)
+- **Windows**에서 세션 변경을 추적할 때의 CPU 사용량을 줄였습니다. **Antigravity CLI** 대화가 많을수록 효과가 큽니다. (#2263)
+- **Claude Code**와 **Codex**의 대화 기록이나 **OpenCode** 데이터베이스가 매우 클 때 세션 정보가 더 빠르게 업데이트됩니다. (#2249, #2250, #2252)
+- **가장자리 도크**의 실행 중 및 대기 중 표시기가 CPU와 GPU를 덜 사용합니다. (#2260)
+- **Gemini CLI** 아이콘을 다른 도구와 같은 스타일로 맞췄으며, 어두운 테마에서 사용량 막대가 더 잘 보입니다. (#2242)
 
 ### 수정
-- **Windows 할당량 기록:** 계정에 마우스를 올리거나 클릭해도 카드가 열리지 않던 문제를 수정했습니다. (#1368)
-- **Windows 기록 카드 외관:** 기본 창의 Acrylic/Accent Blur 및 글래스 배경 설정을 따릅니다. (#1368)
-- **Dots의 Codex 사용량:** 사용량 수집만을 위해 대기 중인 과거 스레드를 복원하지 않습니다. (#1377)
-- **서비스 상태 새로고침:** 제공업체를 다시 표시하면 수동 모드에서도 즉시 상태를 확인합니다. (#1379)
+
+- 배율이 정수가 아닌 **Windows** 디스플레이에서 창을 다시 열거나 앱을 재시작해도 위젯, 대시보드, 트레이 팝오버가 점점 커지지 않습니다. (#2277)
+- Hub 동기화를 사용할 때 다른 기기가 절전 상태여도 자정 이후 **이번 주**, **최근 7일**, **최근 30일**의 세션과 프로젝트를 계속 볼 수 있습니다. (#2267)
+- 이번 달 세션이 매우 많은 기기를 동기화해도 최근 30일의 일별 입력, 캐시, 출력 내역이 유지됩니다. (#2256)
+- **WorkBuddy** 한도에 모두 사용했지만 아직 만료되지 않은 크레딧 패키지를 포함하여, 패키지를 다 써도 남은 비율이 갑자기 올라가지 않습니다. (#2273)
+- **WorkBuddy**와 **CodeBuddy** 세션이 도구 단계 사이에도 실행 중으로 유지되고, 완료된 하위 에이전트가 최대 10분 동안 실행 중으로 표시되던 문제를 수정했습니다. (#2274)
+- 같은 액세스 키를 사용하는 Coding Plan과 Agent Plan 중 하나라도 작동하면 설정에서 **Volcengine**이 연결됨으로 표시됩니다. (#2262)
 <!-- app-update-notes:ko:end -->
 
 ## 다운로드
 
-- **macOS Apple Silicon** — [Token-Monitor-0.87.0-arm64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0-arm64.dmg)
-- **macOS Intel** — [Token-Monitor-0.87.0-x64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0-x64.dmg)
-- **Windows 설치 버전** — [Token-Monitor-Setup-0.87.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-Setup-0.87.0.exe) (권장)
-- **Windows 포터블 버전** — [Token-Monitor-0.87.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0.exe) (설치 필요 없음)
-- **Linux x64** — [Token-Monitor-0.87.0.AppImage](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0.AppImage)
+> **Windows:** 이번 버전은 일시적으로 코드 서명 없이 제공됩니다. 앱 내 업데이트는 평소처럼 작동합니다. 새로 설치할 때 Microsoft Defender SmartScreen의 "Windows의 PC 보호" 화면이 나타나면 **추가 정보**를 누른 뒤 **실행**을 누르세요.
+
+- **macOS Apple Silicon** — [Token-Monitor-0.114.0-arm64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0-arm64.dmg)
+- **macOS Intel** — [Token-Monitor-0.114.0-x64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0-x64.dmg)
+- **Windows 설치 버전** — [Token-Monitor-Setup-0.114.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-Setup-0.114.0.exe)
+- **Linux x64** — [Token-Monitor-0.114.0.AppImage](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0.AppImage)
 
 </details>
 
@@ -194,28 +229,45 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 
 <!-- app-update-notes:ja:start -->
 ### 追加
-- **OpenDesignの使用量上限:** Cookieを手動で設定すると、現在のワークスペースの5時間枠と週間のサブスクリプション上限を確認できます。 (#1366)
-- **サービス状態:** OpenCode、Factory Droid、Kimi、Copilot、Zed、Devinに加え、MiniMaxの中国向け・国際向けサービスを個別に確認できます。 (#1370)
+
+- ダッシュボードに**年間の振り返り**を追加しました。トークン数や費用から、よく使ったツール、モデル、プロジェクトまで、1 年間の AI 利用をひと続きのアニメーションで振り返れます。最後に表示されるカードは PNG として保存またはコピーできます。 (#2197, #2275)
+- 12 月 15 日から 1 月 31 日まで、十分な使用記録があると、ウィジェットが**年間の振り返り**を案内します。**あとで**を選ぶとホームにカードとして残り、トレイメニューからも開けます。 (#2272)
+- **LongCat** のモデルに専用のアイコンと色が付きました。 (#2226)
 
 ### 改善
-- **複数デバイスの同期:** 変更のない使用量の重複アップロードを削減しました。差分アップロードには送信側のデバイスとHubの両方の更新が必要です。 (#1374)
-- **割り当て履歴の位置:** スペースがある場合、カードが画面の内側に向かって開きます。 (#1368)
+
+- **macOS** で、AI ツールのセッションフォルダーが数千個ある場合のバックグラウンドの CPU 負荷を減らしました。 (#2238)
+- **Windows** で、セッションの変更を追跡する際の CPU 負荷を減らしました。**Antigravity CLI** の会話が多い場合に特に効果があります。 (#2263)
+- **Claude Code** や **Codex** の会話記録、**OpenCode** のデータベースが非常に大きい場合に、セッション情報の更新が速くなりました。 (#2249, #2250, #2252)
+- **エッジドック**の実行中と待機中のインジケーターが使う CPU と GPU を減らしました。 (#2260)
+- **Gemini CLI** のアイコンをほかのツールと同じスタイルにそろえ、ダークテーマで使用量バーを見やすくしました。 (#2242)
 
 ### 修正
-- **Windowsの割り当て履歴:** アカウントにカーソルを合わせたりクリックしたりしてもカードが開かない問題を修正しました。 (#1368)
-- **Windowsの履歴カードの外観:** メインウィンドウのAcrylic/Accent Blurと「ガラス背景」の設定を反映します。 (#1368)
-- **DotsのCodex使用量:** 使用量の収集だけを目的に、待機中の過去のスレッドを復元しなくなりました。 (#1377)
-- **サービス状態の更新:** 非表示のサービスを再表示すると、手動モードでもすぐに状態を確認します。 (#1379)
+
+- 表示倍率が整数ではない **Windows** の画面で、ウィンドウを開き直したりアプリを再起動したりしても、ウィジェット、ダッシュボード、トレイポップオーバーが大きくなっていくことがなくなりました。 (#2277)
+- Hub 同期の利用時、ほかのデバイスがスリープ中でも、午前 0 時を過ぎたあとに**今週**、**過去7日間**、**過去30日間**のセッションとプロジェクトを引き続き表示できます。 (#2267)
+- 今月のセッションが非常に多いデバイスを同期しても、過去 30 日間の日ごとの入力、キャッシュ、出力の内訳が保持されます。 (#2256)
+- **WorkBuddy** の利用枠に、使い切ったものの期限が残っているクレジットパッケージも含めるようにしました。パッケージを使い切ったときに残りの割合が急に増えることはありません。 (#2273)
+- **WorkBuddy** と **CodeBuddy** のセッションは、ツールの処理の合間も実行中のまま表示されます。完了したサブエージェントが最大 10 分間実行中と表示される問題も修正しました。 (#2274)
+- 同じアクセスキーを使う Coding Plan と Agent Plan のどちらかが利用できれば、設定で **Volcengine** が連携済みと表示されます。 (#2262)
 <!-- app-update-notes:ja:end -->
 
 ## ダウンロード
 
-- **macOS Apple Silicon** — [Token-Monitor-0.87.0-arm64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0-arm64.dmg)
-- **macOS Intel** — [Token-Monitor-0.87.0-x64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0-x64.dmg)
-- **Windows インストーラー** — [Token-Monitor-Setup-0.87.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-Setup-0.87.0.exe)（推奨）
-- **Windows ポータブル版** — [Token-Monitor-0.87.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0.exe)（インストール不要）
-- **Linux x64** — [Token-Monitor-0.87.0.AppImage](https://github.com/Javis603/token-monitor/releases/download/v0.87.0/Token-Monitor-0.87.0.AppImage)
+> **Windows:** このリリースは一時的にコード署名なしで提供しています。アプリ内アップデートは通常どおり利用できます。新規インストール時に Microsoft Defender SmartScreen の「Windows によって PC が保護されました」が表示された場合は、**詳細情報**を選び、**実行**を選んでください。
+
+- **macOS Apple Silicon** — [Token-Monitor-0.114.0-arm64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0-arm64.dmg)
+- **macOS Intel** — [Token-Monitor-0.114.0-x64.dmg](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0-x64.dmg)
+- **Windows インストーラー** — [Token-Monitor-Setup-0.114.0.exe](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-Setup-0.114.0.exe)
+- **Linux x64** — [Token-Monitor-0.114.0.AppImage](https://github.com/Javis603/token-monitor/releases/download/v0.114.0/Token-Monitor-0.114.0.AppImage)
 
 </details>
+
+</details>
+
+<details>
+<summary><strong>Full Changelog:</strong> <a href="https://github.com/Javis603/token-monitor/compare/v0.113.0...v0.114.0">v0.113.0...v0.114.0</a></summary>
+
+<!-- github-generated-release-notes -->
 
 </details>

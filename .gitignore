@@ -21,8 +21,10 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 worker/.wrangler/
+leaderboard/.wrangler/
 worker/node_modules/
 worker/.dev.vars
+leaderboard/.dev.vars
 devlog/
 .tl-m0-dryrun.log
 

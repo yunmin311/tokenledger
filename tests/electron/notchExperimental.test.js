@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const test = require('node:test');
-const { notchSummaryMode } = require('../../src/electron/notch/data');
+const { desktopSettings } = require('../fixtures/desktopSettings');
+const { normalizeNotchPreferences } = require('../../src/electron/settings/desktopSurfaces.mts');
 
 const rendererDir = path.join(__dirname, '../../src/electron/renderer');
 const app = fs.readFileSync(path.join(rendererDir, 'app.js'), 'utf8');
@@ -86,11 +87,11 @@ test('Notch warning colour control defaults off and saves independently of the s
   }
 });
 
-test('collapsed content choices save sessions-only mode and describe only the selected behaviour', () => {
+test('collapsed content choices save each mode and describe its behaviour inside the option', () => {
   const f = controls('darwin', true);
   let change;
   f.els.notchSummaryModeInput = { value: '', addEventListener: (_event, handler) => { change = handler; } };
-  f.els.notchSummaryModeNote = { dataset: {} };
+  const html = fs.readFileSync(path.join(rendererDir, 'index.html'), 'utf8');
   const start = app.indexOf("els.notchSummaryModeInput?.addEventListener('change'");
   vm.runInNewContext(app.slice(start, app.indexOf('els.edgeDockInput?', start)), f);
   for (const mode of ['sessions', 'tray', 'custom', 'auto']) {
@@ -99,27 +100,21 @@ test('collapsed content choices save sessions-only mode and describe only the se
     assert.deepEqual(f.patches.at(-1), { notchSummaryMode: mode });
     f.syncDockControls();
     const key = mode === 'auto' ? 'settings.notch.summaryModeNote' : `settings.notch.summaryMode.${mode}Note`;
-    assert.equal(f.els.notchSummaryModeNote.dataset.i18n, key);
-    assert.equal(f.els.notchSummaryModeNote.textContent, key);
+    assert.equal(f.els.notchSummaryModeInput.value, mode);
+    assert.ok(html.includes(`data-select-description="${key}"`));
   }
+  assert.doesNotMatch(html, /id="notchSummaryModeNote"/);
 });
 
 test('sessions is the default in settings loading, patching and the collapsed-content control', () => {
-  const main = fs.readFileSync(path.join(rendererDir, '../main.js'), 'utf8');
-  const defaults = main.slice(main.indexOf('function defaultSettings()'), main.indexOf('function readSettings()'));
-  assert.match(defaults, /notchSummaryMode: 'sessions'/);
-  const readStart = main.indexOf('    merged.notchSummaryMode =');
-  const read = main.slice(readStart, main.indexOf('    merged.notchSummaryEnabled =', readStart));
-  const patchStart = main.indexOf('      notchSummaryMode:', main.indexOf('function applySettingsPatch('));
-  const patchSource = main.slice(patchStart, main.indexOf('      notchSummaryEnabled:', patchStart));
+  const defaults = desktopSettings();
+  assert.equal(defaults.notchSummaryMode, 'sessions');
   for (const saved of [{}, { notchFollowTray: false }, { notchFollowTray: true },
     { notchSummaryMode: 'unknown' }, ...['auto', 'sessions', 'tray', 'custom'].map(notchSummaryMode => ({ notchSummaryMode }))]) {
     const expected = ['auto', 'sessions', 'tray', 'custom'].includes(saved.notchSummaryMode) ? saved.notchSummaryMode : 'sessions';
-    const context = { merged: { notchSummaryMode: 'sessions', ...saved }, notchSummaryMode };
-    vm.runInNewContext(read, context);
-    assert.equal(context.merged.notchSummaryMode, expected);
-    const next = vm.runInNewContext(`({${patchSource}})`, { settings: context.merged,
-      patch: { notchFollowTray: false }, notchSummaryMode });
+    const merged = normalizeNotchPreferences({ ...defaults, ...saved });
+    assert.equal(merged.notchSummaryMode, expected);
+    const next = normalizeNotchPreferences(merged, { notchFollowTray: false });
     assert.equal(next.notchSummaryMode, expected, 'an old flag does not rewrite the current choice');
   }
   const f = controls('darwin', true);

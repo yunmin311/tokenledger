@@ -129,10 +129,12 @@ test('Muse polls only usage JSON with closed stdin, bounded output and auto-upda
   let ended = false;
   await runMuseUsageCli('/bin/muse', {
     env: { PATH: '/bin', MUSE_NO_AUTO_UPDATE: '0' },
+    resolveLimitsCliEnv: async env => ({ ...env, HTTPS_PROXY: 'http://proxy.test:8080' }),
     execFile(command, args, options, callback) {
       assert.equal(command, '/bin/muse');
       assert.deepEqual(args, ['usage', '--json']);
       assert.equal(options.env.MUSE_NO_AUTO_UPDATE, '1');
+      assert.equal(options.env.HTTPS_PROXY, 'http://proxy.test:8080');
       assert.equal(options.timeout, 15000);
       assert.equal(options.killSignal, 'SIGKILL');
       assert.equal(options.maxBuffer, 256 * 1024);
@@ -187,6 +189,9 @@ test('Muse terminates a SIGTERM-ignoring probe on timeout, overflow and cancella
         execFile(_command, _args, options, callback) {
           child = execFile(process.execPath, ['-e', `
             process.on('SIGTERM', () => {});
+            // execFile closes stdout before killing on overflow. Keep this
+            // stubborn fixture alive if a pending write reaches that closed pipe.
+            process.stdout.on('error', error => { if (error.code !== 'EPIPE') throw error; });
             process.stdout.write('ready\\n');
             ${reason === 'overflow' ? "setImmediate(() => process.stdout.write('x'.repeat(300000)));" : ''}
             setInterval(() => {}, 1000);

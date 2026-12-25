@@ -6,8 +6,10 @@ const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 const http = require('node:http');
+const customIcon = require('../fixtures/subscriptionIcon');
 
 const { createHub, resolveBindHost } = require('../../src/hub/server');
+const { MAX_JSON_BODY_BYTES } = require('../../src/shared/http');
 const { codexAccountKey } = require('../../src/shared/providers/codex/auth');
 
 function waitFor(predicate, timeoutMs = 1000) {
@@ -149,9 +151,9 @@ test('ingest, devices, and history share the same header gate', async () => {
   }
 });
 
-test('health exposes the Node Hub build identity without authentication', async () => {
+test('health exposes the Node Hub build identity and App deployment without authentication', async () => {
   const dataFile = tempDataFile();
-  const hub = createHub({ port: 0, host: '127.0.0.1', secret: 'shh', dataFile, logger: { error() {}, warn() {} } });
+  const hub = createHub({ port: 0, host: '127.0.0.1', deployment: 'app', secret: 'shh', dataFile, logger: { error() {}, warn() {} } });
   await hub.start();
   try {
     const { port } = hub.server.address();
@@ -159,9 +161,28 @@ test('health exposes the Node Hub build identity without authentication', async 
     const health = await response.json();
     assert.equal(response.status, 200);
     assert.equal(health.runtime, 'node-hub');
+    assert.equal(health.deployment, 'app');
     assert.equal(health.hubBuild.runtime, 'node-hub');
     assert.match(health.hubBuild.coreBuildId, /^sha256:[a-f0-9]{64}$/);
     assert.match(health.hubBuild.runtimeBuildId, /^sha256:[a-f0-9]{64}$/);
+  } finally {
+    await hub.stop();
+    fs.rmSync(dataFile, { force: true });
+  }
+});
+
+test('the device list leaves sessions out on request and keeps the totals', async () => {
+  const dataFile = tempDataFile();
+  const hub = createHub({ host: '127.0.0.1', port: 0, secret: '', dataFile, silent: true });
+  try {
+    await hub.start();
+    hub.ingest({ deviceId: 'dev-a', today: { totalTokens: 5, sessions: { a: { client: 'codex', sessionId: 'a', totalTokens: 5 } } } });
+    const origin = `http://127.0.0.1:${hub.server.address().port}`;
+    const read = async (query) => (await (await fetch(`${origin}/api/devices${query}`)).json()).devices[0];
+    const [full, light] = [await read(''), await read('?sessions=0')];
+    assert.equal(Object.keys(full.periods.today.sessions).length, 1);
+    for (const period of Object.values(full.periods)) delete period.sessions;
+    assert.deepEqual(light, full);
   } finally {
     await hub.stop();
     fs.rmSync(dataFile, { force: true });
@@ -282,7 +303,8 @@ test('ingest without a deviceId throws', () => {
   }
 });
 
-test('onStats fires on ingest and on deleteDevice, and unsubscribe stops it', () => {
+test('onStats fires on ingest and on deleteDevice, and unsubscribe stops it', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const dataFile = tempDataFile();
   const hub = createHub({ port: 0, host: '127.0.0.1', secret: '', dataFile, logger: { error() {} } });
   try {
@@ -290,6 +312,7 @@ test('onStats fires on ingest and on deleteDevice, and unsubscribe stops it', ()
     let lastDeviceCount = -1;
     const unsub = hub.onStats((stats) => { calls += 1; lastDeviceCount = stats.devices.length; });
     hub.ingest({ deviceId: 'dev-a', today: { totalTokens: 5 } });
+    t.mock.timers.tick(100);
     assert.equal(calls, 1);
     assert.equal(lastDeviceCount, 1);
     hub.deleteDevice('dev-a');
@@ -297,6 +320,7 @@ test('onStats fires on ingest and on deleteDevice, and unsubscribe stops it', ()
     assert.equal(lastDeviceCount, 0);
     unsub();
     hub.ingest({ deviceId: 'dev-b', today: { totalTokens: 1 } });
+    t.mock.timers.tick(100);
     assert.equal(calls, 2);
   } finally {
     fs.rmSync(dataFile, { force: true });
@@ -342,7 +366,7 @@ test('oversized ingest returns 413 without storing the device', async () => {
     const response = await fetch(`http://127.0.0.1:${port}/api/ingest`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ deviceId: 'oversized', padding: '🚀'.repeat(270_000) })
+      body: JSON.stringify({ deviceId: 'oversized', padding: '🚀'.repeat(Math.ceil((MAX_JSON_BODY_BYTES + 1) / 4)) })
     });
 
     assert.equal(response.status, 413);
@@ -384,7 +408,7 @@ test('the hub stores one shared subscription list, not one per device', async ()
   await hub.start();
   try {
     const { port } = hub.server.address();
-    const call = (method, body) => fetch(`http://127.0.0.1:${port}/api/subscriptions`, {
+    const call = (method, body) => fetch(`http://127.0.0.1:${port}/api/${method === 'PUT' ? 'v2/' : ''}subscriptions`, {
       method,
       headers: { 'content-type': 'application/json', authorization: 'Bearer shh' },
       ...(body ? { body: JSON.stringify(body) } : {})
@@ -461,13 +485,60 @@ test('the shared subscription list survives a hub restart and needs the secret',
   }
 });
 
+test('the Node hub stores and resets custom icons through the version 2 endpoint', async () => {
+  const dataFile = tempDataFile();
+  const hub = createHub({ port: 0, host: '127.0.0.1', secret: 'shh', dataFile, logger: { error() {}, warn() {} } });
+  await hub.start();
+  try {
+    const { port } = hub.server.address();
+    const get = () => fetch(`http://127.0.0.1:${port}/api/subscriptions`, {
+      headers: { authorization: 'Bearer shh' }
+    });
+    const put = (body, route = '/api/v2/subscriptions') => fetch(`http://127.0.0.1:${port}${route}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer shh' },
+      body: JSON.stringify(body)
+    });
+    const record = {
+      id: 'sub_1', provider: 'custom', customName: 'Mosaic', customAccountName: 'Personal',
+      customColor: '#36c7ab', customIcon, customIconMonochrome: true,
+      amountMinor: 9000, currency: 'HKD', startDate: '2026-05-31'
+    };
+    const unbound = {
+      id: 'sub_2', provider: 'codex', bindingMode: 'none', customAccountName: 'Work',
+      amountMinor: 2000, currency: 'USD', startDate: '2026-05-31'
+    };
+    const response = await put({ subscriptions: [record, unbound], baseUpdatedAt: '' });
+    assert.equal(response.status, 200);
+    const written = await response.json();
+    assert.equal(written.version, 2);
+    const read = await (await get()).json();
+    assert.equal(read.subscriptions[0].customIcon, customIcon);
+    assert.equal(read.subscriptions[0].customColor, record.customColor);
+    assert.equal(read.subscriptions[0].customAccountName, 'Personal');
+    assert.equal(read.subscriptions[1].customAccountName, 'Work');
+    assert.equal(read.subscriptions[1].bindingMode, 'none');
+    assert.equal(read.subscriptions[0].customIconMonochrome, true);
+    const resetIcon = { subscriptions: [{ ...record, customIcon: '' }], baseUpdatedAt: written.updatedAt };
+    assert.equal((await put(resetIcon, '/api/subscriptions')).status, 426);
+    assert.equal((await (await get()).json()).subscriptions[0].customIcon, customIcon);
+    const reset = await (await put(resetIcon)).json();
+    assert.equal(reset.version, 2);
+    assert.equal(reset.subscriptions[0].customIcon, undefined);
+    assert.equal(reset.subscriptions[0].customIconMonochrome, undefined);
+  } finally {
+    await hub.stop();
+    fs.rmSync(dataFile, { force: true });
+  }
+});
+
 test('a malformed subscription write is refused instead of emptying the ledger', async () => {
   const dataFile = tempDataFile();
   const hub = createHub({ port: 0, host: '127.0.0.1', secret: 'shh', dataFile, logger: { error() {}, warn() {} } });
   await hub.start();
   try {
     const { port } = hub.server.address();
-    const put = (body) => fetch(`http://127.0.0.1:${port}/api/subscriptions`, {
+    const put = (body) => fetch(`http://127.0.0.1:${port}/api/v2/subscriptions`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json', authorization: 'Bearer shh' },
       body: JSON.stringify(body)
@@ -554,27 +625,30 @@ test('a currency the app carries no rate for is refused, not rewritten', async (
   await hub.start();
   try {
     const { port } = hub.server.address();
-    const put = (body) => fetch(`http://127.0.0.1:${port}/api/subscriptions`, {
+    const put = (body) => fetch(`http://127.0.0.1:${port}/api/v2/subscriptions`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json', authorization: 'Bearer shh' },
       body: JSON.stringify(body)
     });
-    // Coercing EUR to USD reports an amount the user never entered, and the
+    // Coercing ZAR to USD reports an amount the user never entered, and the
     // endpoint documents this as validation.
     const refused = await put({
-      subscriptions: [{ id: 'a', provider: 'codex', startDate: '2026-05-31', amountMinor: 10000, currency: 'EUR' }],
+      subscriptions: [{ id: 'a', provider: 'codex', startDate: '2026-05-31', amountMinor: 10000, currency: 'ZAR' }],
       baseUpdatedAt: ''
     });
     assert.equal(refused.status, 400);
-    assert.match((await refused.json()).message, /EUR/);
+    assert.match((await refused.json()).message, /ZAR/);
     assert.deepEqual(hub.getSubscriptions().subscriptions, []);
 
-    for (const code of ['USD', 'TWD', 'HKD', 'CNY']) {
+    for (const code of ['USD', 'AUD', 'BRL', 'CAD', 'CHF', 'CNY', 'EUR', 'GBP', 'HKD', 'INR', 'JPY', 'KRW', 'SGD', 'TRY', 'TWD']) {
       const ok = await put({
-        subscriptions: [{ id: 'a', provider: 'codex', startDate: '2026-05-31', currency: code }],
+        subscriptions: [{ id: 'a', provider: 'codex', startDate: '2026-05-31', currency: code, amountMinor: 49999 }],
         baseUpdatedAt: hub.getSubscriptions().updatedAt
       });
       assert.equal(ok.status, 200, `${code} should be accepted`);
+      const { subscriptions: [stored] } = await ok.json();
+      assert.equal(stored.currency, code);
+      assert.equal(stored.amountMinor, 49999);
     }
   } finally {
     await hub.stop();
@@ -902,6 +976,29 @@ test('SSE skips empty fan-out and isolates a throwing response from later client
   } finally {
     spy.restore();
     for (const res of responses) res.emit('close');
+    await hub.stop();
+    fs.rmSync(dataFile, { force: true });
+  }
+});
+
+test('a device that predates plan history cannot write the list at all', async () => {
+  const dataFile = tempDataFile();
+  const hub = createHub({ port: 0, host: '127.0.0.1', secret: 'shh', dataFile, logger: { error() {}, warn() {} } });
+  await hub.start();
+  try {
+    const { port } = hub.server.address();
+    const written = hub.setSubscriptions([{ id: 'sub_1', provider: 'codex', planName: 'Plus', amountMinor: 9000, currency: 'HKD', startDate: '2026-05-31' }], '');
+    // Its old route would put every record back without plan history, unbinding,
+    // custom services and credits, so it is refused and that device stays read-only.
+    const legacy = await fetch(`http://127.0.0.1:${port}/api/subscriptions`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer shh' },
+      body: JSON.stringify({ subscriptions: [], baseUpdatedAt: written.updatedAt })
+    });
+    assert.equal(legacy.status, 426);
+    assert.equal((await legacy.json()).error, 'client_outdated');
+    assert.equal(hub.getSubscriptions().subscriptions.length, 1);
+  } finally {
     await hub.stop();
     fs.rmSync(dataFile, { force: true });
   }

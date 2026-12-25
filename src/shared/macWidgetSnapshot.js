@@ -1,9 +1,11 @@
 'use strict';
 
+const { CURRENCY_RATES } = require('./currency');
 const { CLIENT_LABELS } = require('./clientCatalog');
 const { KNOWN_CLIENTS } = require('./clientTracking');
 const { LIMIT_PROVIDER_IDS, LIMIT_PROVIDER_LABELS, VALID_LIMIT_WINDOW_METRICS } = require('./limits/providers');
-const { limitWindowKindLabel, mimoAccountGroups, mimoProductLabel } = require('./limits/windowLabels');
+const { soleAccountTitle } = require('./limits/accountScope');
+const { limitWindowKindLabel, limitWindowLabel, mimoAccountGroups, mimoProductLabel } = require('./limits/windowLabels');
 const { widgetVendorPalette } = require('./vendorPresentation');
 
 const MAC_WIDGET_SCHEMA_VERSION = 10;
@@ -16,7 +18,6 @@ const KNOWN_LIMIT_STATUSES = new Set([
 ]);
 const KNOWN_WINDOW_KINDS = new Set(['session', 'daily', 'weekly', 'billing']);
 const KNOWN_LIMIT_BOUNDARY_KINDS = new Set(['reset', 'expiry', 'mixed']);
-const CURRENCIES = Object.freeze({ USD: '$', TWD: 'NT$', HKD: 'HK$', CNY: '¥' });
 
 function finiteNumber(value, fallback = 0) {
   const number = typeof value === 'number' ? value : Number(value);
@@ -164,7 +165,7 @@ function widgetWindowLabel(providerId, window, kind) {
       if (kind === 'session' && /\s+5-hour$/i.test(explicit)) return '5-hour';
       if (kind === 'weekly' && /\s+weekly$/i.test(explicit)) return 'Weekly';
     }
-    return explicit;
+    return limitWindowLabel(providerId, { kind, label: explicit });
   }
   return limitWindowKindLabel(providerId, kind);
 }
@@ -212,7 +213,7 @@ function buildProviderBalance(provider) {
   if (!source || typeof source !== 'object') return null;
   const amount = optionalFiniteNumber(source.amount);
   const currency = String(source.currency || '').trim().toUpperCase();
-  if (amount === null || (!Object.hasOwn(CURRENCIES, currency) && currency !== 'CREDITS')) return null;
+  if (amount === null || (!Object.hasOwn(CURRENCY_RATES, currency) && currency !== 'CREDITS')) return null;
   const allTimeSpend = optionalFiniteNumber(source.allTimeSpend);
   return {
     amount,
@@ -242,6 +243,10 @@ function buildQuota(limits, activeCodexAccount) {
     row && typeof row === 'object' && String(row.provider || '').trim().toLowerCase() === 'mimo'
   ));
   const mimoSeveralAccounts = mimoAccountGroups(mimoRows).length > 1;
+  const museRows = providers.filter((row) => (
+    row && typeof row === 'object' && String(row.provider || '').trim().toLowerCase() === 'muse'
+  ));
+  const museHasMultipleSources = new Set(museRows.map((row) => String(row.source || '').trim().toLowerCase()).filter(Boolean)).size > 1;
   const candidates = [];
   for (const [inputIndex, provider] of providers.entries()) {
     if (!provider || typeof provider !== 'object') continue;
@@ -266,6 +271,11 @@ function buildQuota(limits, activeCodexAccount) {
     const accountEmail = maskedWidgetEmail(provider.accountEmail);
     const accountName = safeDisplayName(provider.accountName);
     const product = providerId === 'mimo' ? mimoProductLabel(provider) : '';
+    const source = String(provider.source || '').trim().toLowerCase();
+    const sourceDetail = String(provider.sourceDetail || '').trim().toLowerCase();
+    const sourceLabel = providerId === 'muse' && museHasMultipleSources
+      ? source === 'cli' ? 'Code' : source === 'web' ? 'Web' : ''
+      : '';
     // The lane word alone tells one account's products apart on the widget; the
     // account identity joins only when the provider holds several logical
     // accounts — the grouping the tray's picker and the Limits page go by.
@@ -274,16 +284,17 @@ function buildQuota(limits, activeCodexAccount) {
         ? [accountEmail, accountName, product].filter(Boolean).join(' · ')
         : product)
       : accountEmail || accountName || safeDisplayName(provider.accountLabel);
-    const source = String(provider.source || '').trim().toLowerCase();
-    const sourceDetail = String(provider.sourceDetail || '').trim().toLowerCase();
+    const widgetAccountLabel = accountLabel || sourceLabel;
     const stableRecord = {
       provider: providerId,
       status: normalizedStatus(provider.status),
       balance,
       windows
     };
+    const soleTitle = soleAccountTitle({ ...provider, provider: providerId });
     candidates.push({
       accountKey,
+      soleTitle: maskedWidgetEmail(soleTitle) || safeDisplayName(soleTitle),
       identitySortKey: accountKey
         ? `key:${accountKey}`
         : `anonymous:${source}|${sourceDetail}`,
@@ -293,7 +304,7 @@ function buildQuota(limits, activeCodexAccount) {
       status: stableRecord.status,
       updatedAt: normalizedIso(provider.updatedAt),
       ...(codexAccountMatchesActive(provider, activeCodexAccount) ? { isCurrentAccount: true } : {}),
-      ...(accountLabel ? { accountLabel } : {}),
+      ...(widgetAccountLabel ? { accountLabel: widgetAccountLabel } : {}),
       ...(balance ? { balance } : {}),
       windows
       }
@@ -332,12 +343,10 @@ function buildQuota(limits, activeCodexAccount) {
     return {
       ...candidate.record,
       instanceId,
-      _providerOrdinal: providerOrdinal
+      _providerOrdinal: providerOrdinal,
+      displayName: (providerTotals.get(providerId) === 1 && candidate.soleTitle) || providerLabel(providerId)
     };
-  }).map((provider) => ({
-    ...provider,
-    displayName: providerLabel(provider.provider)
-  }));
+  });
   return output.sort((left, right) => {
     const leftReady = left.status === 'ok' && (left.balance || left.windows.length) ? 0 : 1;
     const rightReady = right.status === 'ok' && (right.balance || right.windows.length) ? 0 : 1;
@@ -355,8 +364,8 @@ function providerLabel(provider) {
 }
 
 // A tool row is named the way the same id's quota row is, so where an id is
-// both the limits name wins: the widget says "Claude" and "Grok" where the
-// app's usage rows say "Claude Code" and "Grok Build".
+// both the limits name wins: the widget says "Grok" where the app's usage row
+// says "Grok Build".
 function toolLabel(id) {
   return LIMIT_PROVIDER_LABELS[id] || CLIENT_LABELS[id] || id;
 }
@@ -578,16 +587,16 @@ function buildPeriodSnapshot(stats, period, history, now) {
 
 function buildPresentation(source = {}) {
   const currencyCode = String(source.currencyCode || source.currency || 'USD').trim().toUpperCase();
-  const safeCurrency = Object.hasOwn(CURRENCIES, currencyCode) ? currencyCode : 'USD';
+  const safeCurrency = Object.hasOwn(CURRENCY_RATES, currencyCode) ? currencyCode : 'USD';
   const locale = String(source.locale || 'auto').trim();
   return {
     currencyCode: safeCurrency,
-    currencySymbol: CURRENCIES[safeCurrency],
+    currencySymbol: CURRENCY_RATES[safeCurrency].symbol,
     currencyRate: Math.max(0.000001, finiteNumber(source.currencyRate, 1)),
     numberStyle: source.compactNumbers === false ? 'full' : 'compact',
     compactTokenUnits: source.compactTokenUnits === 'localized' ? 'localized' : 'western',
     showCost: source.showCost !== false,
-    locale: /^(?:auto|en|zh-CN|zh-TW|ko|ja|pt-BR)$/.test(locale) ? locale : 'auto',
+    locale: /^(?:auto|en|zh-CN|zh-TW|ko|ja|pt-BR|es)$/.test(locale) ? locale : 'auto',
     theme: source.theme === 'custom' ? 'custom' : 'system'
   };
 }

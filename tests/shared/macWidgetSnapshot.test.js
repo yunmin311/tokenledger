@@ -349,12 +349,23 @@ test('merges model display-name collisions before calculating shares', () => {
   assert.match(snapshot.periods.day.models[0].id, /^model-/);
 });
 
+test('preserves KRW provider balances independently of the selected display currency', () => {
+  const snapshot = buildSnapshot({
+    limits: { providers: [
+      { provider: 'deepseek', status: 'ok', balance: { amount: 1380.25, currency: ' krw ' }, windows: [] }
+    ] }
+  }, { now: NOW, presentation: { currencyCode: 'USD' } });
+
+  assert.equal(snapshot.presentation.currencyCode, 'USD');
+  assert.deepEqual(snapshot.quota[0].balance, { amount: 1380.25, currency: 'KRW' });
+});
+
 test('preserves a zero balance and omits missing, non-finite, or unsupported balances', () => {
   const snapshot = buildSnapshot({
     limits: { providers: [
       { provider: 'deepseek', status: 'ok', balance: { amount: '0', currency: ' cny ' } },
       { provider: 'mimo', status: 'ok', balance: { amount: Infinity, currency: 'CNY' } },
-      { provider: 'cursor', status: 'ok', balance: { amount: 4.5, currency: 'EUR' } },
+      { provider: 'cursor', status: 'ok', balance: { amount: 4.5, currency: 'ZAR' } },
       { provider: 'claude', status: 'ok', balance: { amount: 2.5 } },
       { provider: 'codex', status: 'ok' }
     ] }
@@ -927,4 +938,60 @@ test('MiMo widget rows of several accounts keep the account and product distingu
     'r***d@example.com · Renamed MiMo abcdef1 · Desktop Membership',
     'u***r@example.com · Alice MiMo abcdef1 · Console'
   ]);
+});
+
+test('Muse widget rows keep Web and Code sources distinguishable', () => {
+  const snapshot = buildSnapshot({
+    limits: { providers: [
+      { provider: 'muse', source: 'web', status: 'ok', windows: [] },
+      { provider: 'muse', source: 'cli', status: 'unavailable', windows: [] }
+    ] }
+  }, { now: NOW });
+  const labelByStatus = Object.fromEntries(snapshot.quota.map((row) => [row.status, row.accountLabel]));
+  assert.deepEqual(labelByStatus, { ok: 'Web', unavailable: 'Code' });
+});
+
+test('Cursor widget quota labels follow the included period without renaming stored data', () => {
+  for (const [kind, label] of [['weekly', 'Weekly'], ['billing', 'Monthly']]) {
+    const window = Object.freeze({ kind, label: 'Included usage', remainingPercent: 80 });
+    const snapshot = buildSnapshot({ limits: { providers: [{
+      provider: 'cursor', status: 'ok', windows: [window]
+    }] } }, { now: NOW });
+    assert.equal(snapshot.quota[0].windows[0].label, label);
+    assert.equal(window.label, 'Included usage');
+  }
+});
+
+test('all display currencies retain their symbol and provider balance in widget snapshots', () => {
+  const { CURRENCY_RATES } = require('../../src/shared/currency');
+  for (const [code, entry] of Object.entries(CURRENCY_RATES)) {
+    const snapshot = buildSnapshot({
+      limits: { providers: [{ provider: 'deepseek', status: 'ok', balance: { amount: 12.25, currency: code }, windows: [] }] }
+    }, { now: NOW, presentation: { currencyCode: code, currencyRate: entry.rate } });
+    assert.equal(snapshot.presentation.currencyCode, code);
+    assert.equal(snapshot.presentation.currencySymbol, entry.symbol);
+    assert.deepEqual(snapshot.quota[0].balance, { amount: 12.25, currency: code });
+  }
+});
+
+test('a sole third-party account names its widget row through displayName', () => {
+  const row = (accountName, adapterId = 'custom', extra = {}) => ({
+    provider: 'thirdparty', adapterId, accountKey: `key-${accountName}`, accountName, status: 'ok',
+    windows: [{ kind: 'billing', metric: 'credits', label: 'Balance', remaining: 45.99, currency: 'CNY' }], ...extra
+  });
+  const quota = (...providers) => buildSnapshot({ limits: { providers } }, { now: NOW }).quota;
+  const names = (...providers) => quota(...providers).map((provider) => provider.displayName);
+  assert.deepEqual(names(row('Kimi')), ['Kimi']);
+  assert.deepEqual(names(row('Kimi', 'custom', { accountDisplayName: 'Moonshot' })), ['Moonshot']);
+  assert.deepEqual(names(row('work', 'newapi-account')), ['Third-party APIs']);
+  assert.deepEqual(names(row('work', 'newapi-account', { accountDisplayName: 'Relay' })), ['Relay']);
+  assert.deepEqual(names(row('environment', 'newapi-token')), ['Third-party APIs']);
+  assert.deepEqual(names(row('Kimi', 'custom', { accountDisplayName: 'someone@example.com' })), ['s***e@example.com'],
+    'an email rename is masked here whatever the app setting says');
+  const [only] = quota(row('Kimi'));
+  assert.equal('soleTitle' in only, false);
+  const several = quota(row('Kimi'), row('DeepSeek'));
+  assert.deepEqual(several.map((provider) => provider.displayName), ['Third-party APIs', 'Third-party APIs']);
+  assert.equal(several.find((provider) => provider.accountLabel === 'Kimi').instanceId, only.instanceId,
+    'the title never changes the identity a configured widget selected');
 });

@@ -152,6 +152,12 @@
       return result(null, moneyOfRemaining(window, showUsed), window.showMeter !== false);
     }
 
+    if (id === 'mistral') {
+      if (!billing || metric === 'credits') return EMPTY;
+      // Match the grant detail's used/remaining mode without a text prefix.
+      return result(null, moneyOfUsed(window, showUsed));
+    }
+
     if (id === 'kiro') {
       if (!billing) return EMPTY;
       // Overage has no meter and no denominator: one compact line, no bar.
@@ -160,6 +166,10 @@
     }
 
     if (id === 'qoder') return billing ? result(null, rawCount(window, showUsed)) : EMPTY;
+
+    if (id === 'notion' && billing && ['Standard', 'Select'].includes(window.label)) {
+      return result(null, rawCount(window, showUsed));
+    }
 
     if (id === 'zed') {
       if (!billing) return EMPTY;
@@ -174,6 +184,12 @@
       const pool = kind === 'daily' || (billing && Boolean(window.limitId));
       if (!pool) return EMPTY;
       return result(null, window.detail || (compact ? counted(window, showUsed, compact) : ''));
+    }
+
+    if (id === 'hark' && (kind === 'daily' || billing)) {
+      const amount = finite(showUsed ? window.used : window.remaining);
+      const limit = finite(window.limit);
+      return result(null, compact && amount !== null && limit > 0 ? `${compact(amount)} / ${compact(limit)}` : '');
     }
 
     // Kimi's single shared membership meter ships its Kimi-vs-Code composition

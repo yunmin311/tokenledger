@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { SYNC_PAYLOAD_BUDGET_BYTES, postSyncPayload, serializeSyncPayload, syncPayload } = require('../../src/shared/syncPayload');
+const { LEGACY_SYNC_PAYLOAD_BUDGET_BYTES, SYNC_PAYLOAD_BUDGET_BYTES, postSyncPayload, serializeSyncPayload, syncPayload } = require('../../src/shared/syncPayload');
 
 test('sync payload preserves optional bounded project model attribution', () => {
   const summary = {
@@ -32,21 +32,23 @@ test('syncPayload preserves nullish inputs', () => {
   assert.equal(syncPayload(undefined), undefined);
 });
 
-test('oversized model timing detail is omitted before session detail without mutating the source', () => {
+test('a Today timing map that cannot fit is omitted as a unit and sessions can use the space', () => {
   const modelThroughput = Object.fromEntries(Array.from({ length: 13000 }, (_, i) => [
     `model-${i}-${'x'.repeat(20)}`, { timedTokens: 1, timedOutputTokens: 1, timedDurationMs: 1 }
   ]));
   const today = { totalTokens: 13000, outputTokens: 13000, timedTokens: 13000, timedOutputTokens: 13000, timedDurationMs: 13000,
     modelThroughput, sessions: { 'codex:s1': { client: 'codex', sessionId: 's1', totalTokens: 13000 } } };
-  const summary = { deviceId: 'a', today, month: today, allTime: today };
-  const serialized = serializeSyncPayload(summary);
-  assert.ok(serialized.bytes <= SYNC_PAYLOAD_BUDGET_BYTES);
+  const projects = { keep: { label: 'Keep', tokens: 13000 } };
+  const summary = { deviceId: 'a', today, month: today, allTime: { ...today, projects } };
+  const serialized = serializeSyncPayload(summary, { maxBytes: 1024 });
+  assert.ok(serialized.bytes <= 1024);
   for (const name of ['today', 'month', 'allTime']) {
     assert.equal(Object.hasOwn(serialized.payload[name], 'modelThroughput'), false);
     assert.equal(serialized.payload[name].totalTokens, 13000);
     assert.strictEqual(summary[name].modelThroughput, modelThroughput);
   }
   assert.deepEqual(serialized.payload.today.sessions, today.sessions);
+  assert.deepEqual(serialized.payload.allTime.projects, projects);
   assert.equal(serialized.payload.sessionDetailsOmitted, undefined);
   const { normalizePeriod } = require('../../src/shared/usage');
   assert.equal(normalizePeriod(serialized.payload.today).modelThroughput, undefined);
@@ -138,7 +140,11 @@ test('syncPayload bounds uploads by omitting all-time sessions', () => {
       models: { opus: 30 },
       sessions: { old: { totalTokens: 30 } }
     },
-    history: { daily: [{ date: '2026-07-11', totalTokens: 10 }] },
+    history: {
+      daily: [{ date: '2026-07-11', totalTokens: 10 }],
+      dailyTotals: [{ date: '2025-01-01', tokens: 10, cost: 1, activeTimeMs: 1000 }],
+      summary: { activeDays: 1, activeDaysComplete: true }
+    },
     limits: { providers: [] }
   };
 
@@ -212,7 +218,7 @@ test('syncPayload keeps component detail for fixed ranges without carrying it ac
   assert.equal(summary.history.daily[0].tokenComponentsAvailable, true);
 });
 
-test('serializeSyncPayload drops additive History components before existing payload detail', () => {
+test('serializeSyncPayload drops History components when Month sessions cannot make room', () => {
   const row = {
     date: '2026-08-13',
     tokens: 100,
@@ -239,7 +245,7 @@ test('serializeSyncPayload drops additive History components before existing pay
     deviceId: 'dev-a',
     periodWindows: { today: { key: '2026-08-13' } },
     today: { totalTokens: 1, sessions: { keep: { totalTokens: 1 } } },
-    month: { totalTokens: 1, sessions: { keep: { totalTokens: 1 } } },
+    month: { totalTokens: 1 },
     allTime: { totalTokens: 1, projects: { keep: { label: 'Keep', tokens: 1 } } },
     history: { daily: [row], monthly: [], summary: {} }
   };
@@ -250,8 +256,48 @@ test('serializeSyncPayload drops additive History components before existing pay
   assert.equal(Object.hasOwn(compact.payload.history.daily[0], 'tokenComponentsAvailable'), false);
   assert.equal(Object.hasOwn(compact.payload.history.daily[0], 'unclassifiedTokens'), false);
   assert.ok(compact.payload.today.sessions.keep);
-  assert.ok(compact.payload.month.sessions.keep);
   assert.ok(compact.payload.allTime.projects.keep);
+});
+
+test('serializeSyncPayload trims Month sessions before 30-day History components', () => {
+  const counts = { tokens: 100, cost: 1, cacheReadTokens: 60, cacheWriteTokens: 10, outputTokens: 20, unclassifiedTokens: 0 };
+  const daily = Array.from({ length: 30 }, (_, index) => ({
+    date: `2026-09-${String(index + 1).padStart(2, '0')}`,
+    ...counts,
+    tokenComponentsAvailable: true,
+    perClient: { claude: counts },
+    perModel: Object.fromEntries(Array.from({ length: 8 }, (_, model) => [`model-${model}`, counts]))
+  }));
+  const session = { client: 'claude', totalTokens: 100, projectId: 'sha256:p', projectLabel: 'x'.repeat(400) };
+  const summary = {
+    deviceId: 'busy-month',
+    periodWindows: { today: { key: '2026-09-30' } },
+    today: { totalTokens: 100, sessions: { 'claude:live': { ...session, sessionId: 'live' } } },
+    month: {
+      totalTokens: 600_000,
+      sessions: Object.fromEntries(Array.from({ length: 6000 }, (_, index) => [`claude:s${index}`, {
+        ...session, sessionId: `s${index}`, lastUsedAt: new Date(Date.UTC(2026, 8, 1) + index * 60_000).toISOString()
+      }]))
+    },
+    allTime: { totalTokens: 600_000, projects: { keep: { label: 'Keep', tokens: 1 } } },
+    history: { daily, monthly: [], summary: {} }
+  };
+
+  const { payload, bytes } = serializeSyncPayload(summary);
+  assert.ok(bytes <= SYNC_PAYLOAD_BUDGET_BYTES);
+  assert.deepEqual(payload.history.daily, daily);
+  assert.ok(payload.month.sessions['claude:s5999']);
+  assert.equal(Object.keys(payload.month.sessions).length + payload.sessionDetailsOmitted.month, 6000);
+  assert.ok(payload.today.sessions['claude:live']);
+
+  // Just over budget: components alone used to make room here, so the project
+  // rollup must not become the new casualty.
+  const full = serializeSyncPayload(summary, { maxBytes: Number.MAX_SAFE_INTEGER });
+  const slightly = serializeSyncPayload(summary, { maxBytes: full.bytes - 1 });
+  assert.ok(slightly.bytes < full.bytes);
+  assert.deepEqual(slightly.payload.history.daily, daily);
+  assert.ok(slightly.payload.allTime.projects.keep);
+  assert.ok(slightly.payload.sessionDetailsOmitted.month > 0);
 });
 
 test('serializeSyncPayload keeps payload reductions monotonic across components and projects', () => {
@@ -324,6 +370,35 @@ test('serializeSyncPayload keeps payload reductions monotonic across components 
   assert.equal(compact.payload.allTimeProjectsOmitted, true);
   assert.equal(Object.hasOwn(compact.payload.history.daily[0], 'tokenComponentsAvailable'), false);
   assert.equal(Object.hasOwn(compact.payload.history.daily[0].perClient['client-0'], 'cacheReadTokens'), false);
+});
+
+test('serializeSyncPayload omits oversized all-time daily totals and marks history incomplete', () => {
+  const dailyTotals = Array.from({ length: 40 }, (_, index) => ({
+    date: new Date(Date.UTC(2026, 0, index + 1)).toISOString().slice(0, 10),
+    tokens: 1000 + index,
+    cost: index / 10,
+    activeTimeMs: index * 1000
+  }));
+  const summary = {
+    deviceId: 'large-calendar',
+    today: { totalTokens: 10 },
+    month: { totalTokens: 20 },
+    allTime: { totalTokens: 30 },
+    history: {
+      daily: dailyTotals.slice(-2),
+      dailyTotals,
+      summary: { activeDays: 40, activeDaysComplete: true }
+    }
+  };
+
+  const { payload, bytes } = serializeSyncPayload(summary, { maxBytes: 500 });
+
+  assert.ok(bytes <= 500, `expected ${bytes} bytes to fit the test budget`);
+  assert.equal(Object.hasOwn(payload.history, 'dailyTotals'), false);
+  assert.equal(payload.history.dailyTotalsOmitted, 40);
+  assert.equal(payload.history.summary.activeDaysComplete, false);
+  assert.equal(summary.history.dailyTotals.length, 40);
+  assert.equal(summary.history.summary.activeDaysComplete, true);
 });
 
 test('syncPayload strips recomputable projects and keeps bounded all-time projects', () => {
@@ -456,7 +531,44 @@ test('postSyncPayload retries a legacy 413 when only History components can be r
   assert.equal(Object.hasOwn(bodies[1].history.daily[0], 'tokenComponentsAvailable'), false);
 });
 
-test('postSyncPayload reports the actual reduced size after budget omission', async () => {
+test('postSyncPayload retries a 413 within the legacy 1 MiB budget', async () => {
+  const bodies = [];
+  const responses = [
+    { status: 413, ok: false, async arrayBuffer() { return new ArrayBuffer(0); } },
+    { status: 200, ok: true }
+  ];
+  const sessionCount = 6000;
+  const sessions = Object.fromEntries(Array.from({ length: sessionCount }, (_, index) => [
+    `claude:s${index}`,
+    {
+      client: 'claude',
+      sessionId: `s${index}`,
+      totalTokens: 100,
+      lastUsedAt: `2026-07-${String((index % 28) + 1).padStart(2, '0')}T00:00:00.000Z`,
+      projectId: 'sha256:large',
+      projectLabel: 'x'.repeat(256),
+      models: { opus: 100 }
+    }
+  ]));
+  const { response, retried, payload } = await postSyncPayload(async (_url, options) => {
+    bodies.push(options.body);
+    return responses.shift();
+  }, 'http://hub/api/ingest', {
+    summary: {
+      deviceId: 'legacy-hub',
+      month: { totalTokens: sessionCount * 100, sessions },
+      allTime: { totalTokens: sessionCount * 100 }
+    }
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(retried, true);
+  assert.ok(Buffer.byteLength(bodies[0], 'utf8') > 1024 * 1024);
+  assert.ok(Buffer.byteLength(bodies[1], 'utf8') <= LEGACY_SYNC_PAYLOAD_BUDGET_BYTES);
+  assert.ok(payload.sessionDetailsOmitted.month > 0);
+});
+
+test('postSyncPayload fits oversized projects without logging inline omission', async () => {
   let postedBody = '';
   const logs = [];
   const { payload } = await postSyncPayload(async (_url, options) => {
@@ -475,7 +587,8 @@ test('postSyncPayload reports the actual reduced size after budget omission', as
 
   const postedBytes = Buffer.byteLength(postedBody, 'utf8');
   assert.equal(payload.allTimeProjectsOmitted, true);
-  assert.equal(logs[0], `all-time project breakdown omitted; payload reduced to ${postedBytes} bytes (budget ${SYNC_PAYLOAD_BUDGET_BYTES})`);
+  assert.ok(postedBytes <= SYNC_PAYLOAD_BUDGET_BYTES);
+  assert.deepEqual(logs, []);
 });
 
 test('serializeSyncPayload keeps totals and projects while bounding large month session detail', () => {
@@ -577,8 +690,9 @@ test('serializeSyncPayload omits an oversized period project rollup as a final f
   assert.equal(Object.keys(summary.month.projects).length, 30);
 });
 
-test('postSyncPayload reports omitted session detail without changing period totals', async () => {
-  const sessions = Object.fromEntries(Array.from({ length: 2600 }, (_, index) => [
+test('postSyncPayload silently trims inline sessions without changing period totals', async () => {
+  const sessionCount = 6000;
+  const sessions = Object.fromEntries(Array.from({ length: sessionCount }, (_, index) => [
     `claude:s${index}`,
     { client: 'claude', sessionId: `s${index}`, totalTokens: 100, lastUsedAt: `2026-07-${String((index % 28) + 1).padStart(2, '0')}T00:00:00.000Z`, projectId: 'sha256:large', projectLabel: 'x'.repeat(256), models: { opus: 100 } }
   ]));
@@ -590,18 +704,18 @@ test('postSyncPayload reports omitted session detail without changing period tot
   }, 'http://hub/api/ingest', {
     summary: {
       deviceId: 'large',
-      month: { totalTokens: 260000, sessions, projects: { large: { label: 'Large', tokens: 260000, costUsd: 0, clients: { claude: 260000 } } } },
-      allTime: { totalTokens: 260000 }
+      month: { totalTokens: sessionCount * 100, sessions, projects: { large: { label: 'Large', tokens: sessionCount * 100, costUsd: 0, clients: { claude: sessionCount * 100 } } } },
+      allTime: { totalTokens: sessionCount * 100 }
     },
     logger: (message) => logs.push(message)
   });
 
   assert.equal(response.ok, true);
-  assert.equal(posted.month.totalTokens, 260000);
+  assert.equal(posted.month.totalTokens, sessionCount * 100);
   assert.ok(Buffer.byteLength(JSON.stringify(posted), 'utf8') <= SYNC_PAYLOAD_BUDGET_BYTES);
   assert.deepEqual(posted.sessionDetailsOmitted, payload.sessionDetailsOmitted);
   assert.ok(payload.sessionDetailsOmitted.month > 0);
-  assert.match(logs.at(-1), /^session detail omitted for sync \(month: \d+\)/);
+  assert.deepEqual(logs, []);
 });
 
 
@@ -621,4 +735,52 @@ test('discarded allTime sessions are never accessed or cloned before text saniti
     assert.equal(Object.hasOwn(allTime, 'sessions'), true);
     assert.strictEqual(summary.periods.allTime.sessions.a, session);
   }
+});
+
+
+test('acknowledged History omission does not reintroduce compact daily totals', () => {
+  const summary = {
+    deviceId: 'acknowledged-calendar',
+    history: {
+      daily: [{ date: '2026-11-05', tokens: 10 }],
+      dailyTotals: [{ date: '2024-01-01', tokens: 10, cost: 0, activeTimeMs: 0 }],
+      summary: { activeDays: 1, activeDaysComplete: true }
+    }
+  };
+  const { payload } = serializeSyncPayload(summary, { omitHistory: true });
+  assert.equal(Object.hasOwn(payload, 'history'), false);
+  assert.equal(summary.history.dailyTotals.length, 1);
+});
+
+test('new daily totals never evict legacy detail that already fits the sync budget', () => {
+  const summary = {
+    deviceId: 'calendar-priority',
+    today: { totalTokens: 10, sessions: { keep: { client: 'claude', sessionId: 'keep', totalTokens: 10 } },
+      modelThroughput: { model: { timedTokens: 10, timedOutputTokens: 5, timedDurationMs: 1000 } } },
+    month: { totalTokens: 20, sessions: { keep: { client: 'claude', sessionId: 'month', totalTokens: 20 } } },
+    allTime: { totalTokens: 30, projects: { keep: { label: 'x'.repeat(12000), tokens: 30, clients: { claude: 30 } } } },
+    history: { daily: [{ date: '2026-11-09', tokens: 10, outputTokens: 5, tokenComponentsAvailable: true }],
+      monthly: [], summary: { activeDaysComplete: true } }
+  };
+  const legacy = serializeSyncPayload(summary);
+  const maxBytes = legacy.bytes + 128;
+  summary.history.dailyTotals = Array.from({ length: 40 }, (_, i) => ({
+    date: new Date(Date.UTC(2026, 0, i + 1)).toISOString().slice(0, 10), tokens: 10, cost: 0.01, activeTimeMs: 1000
+  }));
+  const original = structuredClone(summary);
+  const result = serializeSyncPayload(summary, { maxBytes });
+  assert.ok(result.bytes <= maxBytes);
+  for (const name of ['today', 'month', 'allTime']) assert.deepEqual(result.payload[name], legacy.payload[name]);
+  assert.deepEqual(result.payload.history.daily, legacy.payload.history.daily);
+  assert.equal(result.payload.history.dailyTotals, undefined);
+  assert.equal(result.payload.history.dailyTotalsOmitted, 40);
+  assert.equal(result.payload.history.summary.activeDaysComplete, false);
+  assert.deepEqual(summary, original);
+
+  const reduced = serializeSyncPayload(summary, { maxBytes: 500 });
+  assert.ok(reduced.bytes <= 500);
+  assert.equal(reduced.payload.history.dailyTotals, undefined, 'later rebuilds must not restore omitted totals');
+  assert.equal(reduced.payload.history.dailyTotalsOmitted, 40);
+  assert.equal(reduced.payload.history.summary.activeDaysComplete, false);
+  assert.equal(reduced.payload.allTimeProjectsOmitted, true, 'legacy reduction still applies when necessary');
 });

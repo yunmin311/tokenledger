@@ -26,13 +26,13 @@ The data directory is a non-empty `MINIMAX_DATA_DIR`, else `MAVIS_DATA_DIR`, as 
 
 Each session directory holds `messages.jsonl`, the active history, and `snapshots/g<generation>--<id>.jsonl`, the whole active history before each compaction. Compaction keeps the identity of every message it retains, so assistant messages are counted once by `message_id` across the chain. Pi usage keeps cache reads out of `input`. MiniMax Code reports reasoning inside `output`, while tokscale adds `reasoning` on top of it, so a reported `reasoning` is added only when it cannot be part of `output`.
 
-The runtime also projects usage into the SQLite `local_runtime_token_usage` table, but that projection is best effort (a failed write is swallowed) and records no model, so usage never comes from it. The same database supplies only Session titles and workspaces.
+The runtime also projects usage into the SQLite `local_runtime_token_usage` table. That projection is best effort (a failed write is swallowed) and early releases left its model empty, so main turns always come from the history files. Advisor calls take their usage from the projection, which splits the cache buckets, and fall back to the `advisor` tool results in the history when it has no matching row. Each call counts once, under the advisor's model in the Session that asked. The same database supplies Session titles and workspaces.
 
 Deleting or rewinding a Session in MiniMax Code removes its history, as in other tools; the deleted-session archive keeps usage already observed.
 
 ## Watching and custom paths
 
-The watcher follows each store's `v2/sessions` tree and the headless `mcode` directories. MiniMax Code writes there only during a turn, and the scan does not write back, so the watch cannot re-trigger itself. Custom scan paths are disabled for `mcode`: an extra root would reach only upstream's headless scan, never the store.
+The watcher follows each store's `v2/sessions` tree and the headless `mcode` directories. MiniMax Code writes there only during a turn, and the scan does not write back, so the watch cannot re-trigger itself. A custom `mcode` scan path is a MiniMax Code data directory — the directory containing `v2/sessions`, such as `.minimax` or `.minimax-<profile>` — not its parent.
 
 The fork caches the usage rows of each history file by length and mtime in `token-monitor/mcode-<home hash>.json` under tokscale's cache directory, one file per scanned home, because history files carry whole conversations and tool output.
 

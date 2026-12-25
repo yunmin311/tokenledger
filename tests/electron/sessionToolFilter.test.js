@@ -6,8 +6,7 @@ const path = require('node:path');
 const test = require('node:test');
 
 const app = fs.readFileSync(path.join(__dirname, '../../src/electron/renderer/app.js'), 'utf8');
-const start = app.indexOf('function renderSessionToolFilter(');
-const end = app.indexOf('\n}', start) + 2;
+const { create, filterRows } = require('../../src/electron/renderer/sessionToolFilter');
 
 function setup() {
   const document = { activeElement: null };
@@ -35,11 +34,13 @@ function setup() {
   const els = { sessionToolFilter: host, sessionToolFilterItems: strip,
     sessionToolPrevious: element(), sessionToolNext: element(), breakdown: { scrollTop: 42 } };
   let renders = 0;
-  const filter = Function('state', 'els', 'document', 'KNOWN_CLIENTS', 'clientLabels', 'clientsWithIcon',
-    'currentLocale', 't', 'render', 'updateSessionToolScrollButtons', 'sessionToolClients', `${app.slice(start, end)}; return renderSessionToolFilter;`)(
-    state, els, document, [{ id: 'claude' }, { id: 'codex' }], { claude: 'Claude Code', codex: 'Codex' },
-    new Set(['claude', 'codex']), () => 'en', key => key, () => renders++, () => {}, appFunction('sessionToolClients', [], []));
-  return { state, els, document, host, strip, filter, renders: () => renders };
+  strip.ownerDocument = document;
+  const controls = create({
+    state, els, knownClients: [{ id: 'claude' }, { id: 'codex' }],
+    clientLabels: { claude: 'Claude Code', codex: 'Codex' }, clientsWithIcon: new Set(['claude', 'codex']),
+    currentLocale: () => 'en', t: key => key, onChange: () => renders++
+  });
+  return { state, els, document, host, strip, controls, filter: controls.render, renders: () => renders };
 }
 
 const rows = [
@@ -56,8 +57,6 @@ test('tool buttons include grouped sessions, follow catalog order and toggle the
   assert.equal(codex.attributes['aria-label'], 'Codex');
   codex.focus();
   codex.click();
-  assert.equal(ui.state.sessionPage, 0);
-  assert.equal(ui.els.breakdown.scrollTop, 0);
   assert.equal(ui.renders(), 1);
   assert.deepEqual(ui.filter(rows).map(row => row.key), ['codex-review', 'codex-1']);
   assert.equal(ui.strip.children[2].attributes['aria-pressed'], 'true');
@@ -93,19 +92,12 @@ test('a changed period with no matching tool resets selection and fallback rows 
   assert.equal(ui.host.hidden, true);
 });
 
-function appFunction(name, parameters, values) {
-  const start = app.indexOf(`function ${name}(`);
-  const end = app.indexOf('\n}', start) + 2;
-  return Function(...parameters, `${app.slice(start, end)}; return ${name};`)(...values);
-}
-
 test('overflow arrows follow native scroll position and viewport size', () => {
+  const { els, host, strip, controls } = setup();
   const classes = new Set();
-  const strip = { scrollLeft: 0, clientWidth: 200, scrollWidth: 500 };
-  const els = { sessionToolFilterItems: strip,
-    sessionToolFilter: { classList: { toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); } } },
-    sessionToolPrevious: {}, sessionToolNext: {} };
-  const update = appFunction('updateSessionToolScrollButtons', ['els'], [els]);
+  strip.scrollWidth = 500;
+  host.classList.toggle = (name, enabled) => enabled ? classes.add(name) : classes.delete(name);
+  const update = controls.updateScrollButtons;
   update();
   assert.equal(classes.has('has-overflow'), true);
   assert.equal(els.sessionToolPrevious.disabled, true);
@@ -128,16 +120,15 @@ test('overflow arrows follow native scroll position and viewport size', () => {
 test('arrow clicks request native scrolling and respect reduced motion', () => {
   for (const reduced of [false, true]) {
     const requests = [];
-    const els = { sessionToolFilterItems: { clientWidth: 200, scrollBy: options => requests.push(options) } };
-    const scroll = appFunction('scrollSessionTools', ['els', 'prefersReducedMotion', 'reducedMotionMedia'], [els, () => reduced, {matches:false}]);
-    scroll(1);
-    scroll(-1);
+    const { strip, controls } = setup();
+    strip.scrollBy = options => requests.push(options);
+    controls.scroll(1, reduced);
+    controls.scroll(-1, reduced);
     assert.deepEqual(requests, [
       { left: 150, behavior: reduced ? 'instant' : 'smooth' },
       { left: -150, behavior: reduced ? 'instant' : 'smooth' }
     ]);
   }
-  assert.doesNotMatch(app, /scrollSessionToolsWithWheel/);
 });
 
 
@@ -149,6 +140,9 @@ test('cross-tool groups remain reachable from every member tool', () => {
   assert.deepEqual(ui.strip.children.map(button => button.dataset.client), ['', 'claude', 'codex']);
   ui.strip.children[1].click();
   assert.deepEqual(ui.filter([group]), [group]);
+  assert.deepEqual(filterRows([group, { kind: 'model', client: 'claude' }], 'claude'), [group]);
+  assert.deepEqual(filterRows([group], 'codex'), [group]);
+  assert.deepEqual(filterRows([group], 'other'), []);
 });
 
 test('filter controls retain their icons when decorative tool icons are disabled', () => {
@@ -169,9 +163,15 @@ test('both direct detail render paths hide the list filter immediately', () => {
     const end = app.indexOf('  const head =', start);
     const hidden = new Set();
     const node = {classList:{add(name) {hidden.add(name);},remove(){}}};
-    const els = {sessionToolFilter:node,breakdown:{classList:{add(){}}},sessionDetail:node,sessionDetailHead:node};
+    const subtotalClasses = new Set();
+    const sortClasses = new Set();
+    const els = {sessionToolFilter:node, sessionSortToggle:{classList:{add(name){sortClasses.add(name);}}},
+      sessionToolSubtotal:{classList:{add(name){subtotalClasses.add(name);}}},
+      breakdown:{classList:{add(){}}},sessionDetail:node,sessionDetailHead:node};
     Function('els', `${app.slice(start, end)}\n}; return ${name};`)(els)();
     assert.equal(hidden.has('hidden'), true, name);
+    assert.equal(sortClasses.has('hidden'), true, name);
+    assert.equal(subtotalClasses.has('hidden'), true, name);
   }
 });
 
@@ -187,15 +187,57 @@ test('filter buttons keep accessible names without tooltips', () => {
 });
 
 test('hiding Sessions hides its toolbar after resolving the replacement view', () => {
-  const start = app.indexOf('function renderAppContent()');
+  const start = app.indexOf('function renderAppContent(');
   const end = app.indexOf('  const pluginPage =', start);
   const state = {breakdown:'session',openSession:null};
   let hidden = false;
-  const render = Function('state', 'els', 'visibleStatsSurface', 'statsRenderScheduler', 'ensureBreakdownVisible',
-    `${app.slice(start,end)}\n}; return renderAppContent;`)(state,
+  let reasonixView;
+  const labels = { entries: new Map([['session', {}]]) };
+  const render = Function('state', 'sessionRowLabelCache', 'els', 'visibleStatsSurface', 'statsRenderScheduler', 'ensureBreakdownVisible',
+    'loadReasonixSessionList', 'syncSessionSearchChrome',
+    `${app.slice(start,end)}\n}; return renderAppContent;`)(state, labels,
     {sessionToolFilter:{classList:{add(name){hidden=name==='hidden';}}}},
-    ()=>'main', {request(){}}, ()=>{state.breakdown='tool';});
+    ()=>'main', {request(){}}, ()=>{state.breakdown='tool';}, ()=>{reasonixView=state.breakdown;}, ()=>{});
   render();
   assert.equal(state.breakdown,'tool');
+  assert.equal(reasonixView,'tool');
+  assert.equal(labels.entries, null, 'leaving Sessions releases cached labels');
   assert.equal(hidden,true);
+});
+
+test('a current synced TOTAL list cannot supply missing metrics even for the same device ID', () => {
+  const start = app.indexOf('function renderSessionToolSubtotal(');
+  const end = app.indexOf('\nfunction renderRows(', start);
+  const state = {
+    period: 'allTime', mode: 'sync', sessionToolFilter: 'codex',
+    settings: { deviceId: 'local' },
+    stats: { snapshot: { id: 'current' }, periods: { allTime: { totalTokens: 1000, clients: { codex: 800 } } }, devices: [
+      { deviceId: 'local', periods: { allTime: { clients: { codex: 800 } } } }
+    ] }
+  };
+  const els = {
+    sessionToolSubtotal: { classList: { toggle() {} } }, sessionToolSubtotalLabel: {},
+    sessionToolSubtotalShare: {}, sessionToolSubtotalTokens: {}, sessionToolSubtotalCost: {}
+  };
+  const readings = [];
+  const render = Function('state', 'els', 'allTimeSessions', 'sessionRowsApi', 't', 'formatNumber', 'setTotalCost', 'clientLabels',
+    `${app.slice(start, end)}\nreturn renderSessionToolSubtotal;`)(state, els, { current: () => true },
+    require('../../src/electron/renderer/sessionRows'), (_key, params) => params.percent ?? params.tool,
+    String, (...args) => readings.push(args.slice(0, 2)), { codex: 'Codex' });
+  const rows = [{ kind: 'session', client: 'codex', value: 500, cost: 0.2, unpricedTokens: 25 }];
+  render(rows, false);
+  assert.equal(els.sessionToolSubtotalTokens.textContent, '800');
+  assert.equal(els.sessionToolSubtotalShare.textContent, '80%');
+  assert.deepEqual(readings.at(-1), [null, null]);
+  state.stats.periods.allTime.costUsd = 0;
+  render(rows, false);
+  assert.deepEqual(readings.at(-1), [0, null]);
+  state.stats.periods.allTime.clientUnpricedTokens = { codex: 25 };
+  render(rows, false);
+  assert.deepEqual(readings.at(-1), [0, 25]);
+  delete state.stats.periods.allTime.costUsd;
+  delete state.stats.periods.allTime.clientUnpricedTokens;
+  state.mode = 'local';
+  render(rows, false);
+  assert.deepEqual(readings.at(-1), [0.2, 25]);
 });

@@ -128,8 +128,9 @@ test('native host visibility does not refill settings drafts, while pending sett
   let flushes = 0;
   const context = vm.createContext({
     state: { settings: { hubMode: 'local' }, floatingBubble: {} }, els: {}, settingsDomSyncPending: false,
-    syncPluginTrayDemand() {}, pluginViewHost: null,
+    syncPluginTrayDemand() {}, pluginViewHost: null, pluginBridge: null, syncPluginLimitsDemand() {},
     statsRenderScheduler: { visibilityChanged: () => true, flush: () => flushes++ },
+    liveTokenRateRenderPending: false,
     isRendererWindowHidden: () => false, applyFloatingBubbleState() {},
     isSettingsSurfaceVisible: () => true, syncSettingsForm: () => syncs++,
     renderConnectionStatus() {}, signalContentReady() {}, ensureServiceStatusTicker() {}

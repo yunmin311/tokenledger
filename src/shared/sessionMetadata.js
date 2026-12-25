@@ -1,13 +1,16 @@
 'use strict';
 
 const fs = require('node:fs');
+const { normalizeLatestModel } = require('./usage');
 const { isCompressedCodexTranscript, readCompressedCodexTranscript } = require('./providers/codex/transcript');
 const os = require('node:os');
 const { hashKey } = require('./hashKey');
-const { normalizeSessionContext } = require('./sessionContext');
+const { resolveProjectRoot } = require('./projectRoot');
+const { normalizeSessionContext, shouldReadSessionContext } = require('./sessionContext');
 const { normalizeReasoningEffort, isSessionReasoningEffortClient } = require('./sessionLive');
 const claudeSessionMetadata = require('./providers/claude/sessionMetadata');
 const antigravitySessionMetadata = require('./providers/antigravity/sessionMetadata');
+const catpawSessionMetadata = require('./providers/catpaw/sessionMetadata');
 const codebuddySession = require('./providers/codebuddy/sessionMetadata');
 const codexSession = require('./providers/codex/sessionMetadata');
 const cursorSessionMetadata = require('./providers/cursor/sessionMetadata');
@@ -19,8 +22,8 @@ const workbuddySession = require('./providers/workbuddy/sessionMetadata');
 const devinSessionMetadata = require('./providers/devin/sessionMetadata');
 const grokSessionMetadata = require('./providers/grok/sessionMetadata');
 const zcodeSessionMetadata = require('./providers/zcode/sessionMetadata');
-const { readT3SessionRelationResult } = require('./t3SessionMetadata');
-const { supportsT3SessionClient, nativeAccountingId } = require('./t3SessionIdentity');
+const { readT3SessionRelationResult } = require('./t3/sessionMetadata');
+const { revokeT3SessionLinks, supportsT3SessionClient, nativeAccountingId } = require('./t3/sessionIdentity');
 
 function isoFromDate(value) {
   const date = value instanceof Date ? value : new Date(value || '');
@@ -42,21 +45,22 @@ function timestampFromSessionId(id) {
   return isoFromDate(new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second)));
 }
 
-function readFileTail(filePath, bytes = 64 * 1024) {
+function readFileTailBuffer(filePath, bytes = 64 * 1024) {
   let fd;
   try {
     if (isCompressedCodexTranscript(filePath)) {
       const decoded = readCompressedCodexTranscript(filePath);
-      return decoded.subarray(Math.max(0, decoded.length - bytes)).toString('utf8');
+      return decoded.subarray(Math.max(0, decoded.length - bytes));
     }
     fd = fs.openSync(filePath, 'r');
     const stat = fs.fstatSync(fd);
     const length = Math.min(bytes, stat.size);
-    const buffer = Buffer.alloc(length);
-    fs.readSync(fd, buffer, 0, length, Math.max(0, stat.size - length));
-    return buffer.toString('utf8');
+    if (length <= 0) return Buffer.alloc(0);
+    const buffer = Buffer.allocUnsafe(length);
+    const read = fs.readSync(fd, buffer, 0, length, Math.max(0, stat.size - length));
+    return read === length ? buffer : buffer.subarray(0, read);
   } catch (_) {
-    return '';
+    return null;
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch (_) {}
@@ -80,7 +84,7 @@ function timestampFromJsonLine(line) {
 // aliases it already understands, so nothing downstream needs to know the scan
 // supplied them. A binary that does not emit the arrays leaves every row
 // untouched and the file-reading resolvers below still answer.
-function applyTokscaleSessionMetadata(json, { resolveProjects = true } = {}) {
+function applyTokscaleSessionMetadata(json, { resolveProjects = true, projectIdentityCache = null } = {}) {
   const rows = Array.isArray(json?.entries) ? json.entries : [];
   const result = { sessions: 0, projects: 0 };
   if (rows.length === 0) return result;
@@ -92,23 +96,34 @@ function applyTokscaleSessionMetadata(json, { resolveProjects = true } = {}) {
     if (client && sessionId) sessionMeta.set(`${client}:${sessionId}`, entry);
   }
   // Identity is resolved per workspace, not per row: a scan has far more rows
-  // than workspaces, and projectIdentity hashes.
+  // than workspaces, and projectIdentity hashes. When a multi-window scan passes
+  // a shared projectIdentityCache, each unique workspace path resolves once.
   const identities = new Map();
-  for (const entry of Array.isArray(json?.workspaces) ? json.workspaces : []) {
-    const key = String(entry?.workspaceKey ?? entry?.workspace_key ?? '').trim();
-    if (!key || identities.has(key)) continue;
-    // Only a decoded path is an answer. It is what makes Claude Code's
-    // dash-mangled slug and Codex's plain path name one project, and tokscale
-    // returns none when the key is opaque or its directory is gone — exactly
-    // the cases where a transcript still records the real `cwd`, so hashing the
-    // raw key here would both lose that answer and mint a second identity for a
-    // directory that already has one. Leaving it unattributed hands the session
-    // back to the file-reading resolvers.
-    const path = String(entry?.path || '').trim();
-    const identity = path ? projectIdentity(path) : {};
-    identities.set(key, identity.projectId
-      ? { projectId: identity.projectId, projectLabel: identity.projectLabel || String(entry?.label || '').trim() }
-      : null);
+  if (resolveProjects) {
+    for (const entry of Array.isArray(json?.workspaces) ? json.workspaces : []) {
+      const key = String(entry?.workspaceKey ?? entry?.workspace_key ?? '').trim();
+      if (!key || identities.has(key)) continue;
+      // Only a decoded path is an answer. It is what makes Claude Code's
+      // dash-mangled slug and Codex's plain path name one project, and tokscale
+      // returns none when the key is opaque or its directory is gone — exactly
+      // the cases where a transcript still records the real `cwd`, so hashing the
+      // raw key here would both lose that answer and mint a second identity for a
+      // directory that already has one. Leaving it unattributed hands the session
+      // back to the file-reading resolvers.
+      const workspacePath = String(entry?.path || '').trim();
+      let identity;
+      if (!workspacePath) {
+        identity = {};
+      } else if (projectIdentityCache && projectIdentityCache.has(workspacePath)) {
+        identity = projectIdentityCache.get(workspacePath);
+      } else {
+        identity = projectIdentity(workspacePath);
+        if (projectIdentityCache) projectIdentityCache.set(workspacePath, identity);
+      }
+      identities.set(key, identity.projectId
+        ? { projectId: identity.projectId, projectLabel: identity.projectLabel || String(entry?.label || '').trim() }
+        : null);
+    }
   }
   if (sessionMeta.size === 0 && identities.size === 0) return result;
 
@@ -145,42 +160,72 @@ function applyTokscaleSessionMetadata(json, { resolveProjects = true } = {}) {
 }
 
 const projectPathCache = new Map();
+const PROJECT_PATH_HEAD_LIMIT = 256 * 1024;
+const PROJECT_PATH_INITIAL_READ = 16 * 1024;
+const PROJECT_PATH_READ_BUFFER = Buffer.alloc(PROJECT_PATH_INITIAL_READ);
+
+function projectPathFromJsonBuffer(buffer, start, limit) {
+  let pos = start;
+  while (pos < limit) {
+    const newline = buffer.indexOf(0x0a, pos);
+    const end = newline === -1 || newline > limit ? limit : newline;
+    const lineEnd = end > pos && buffer[end - 1] === 0x0d ? end - 1 : end;
+    const lineStart = pos;
+    pos = end + 1;
+    if (lineEnd <= lineStart) continue;
+    try {
+      const obj = JSON.parse(buffer.toString('utf8', lineStart, lineEnd));
+      const payload = obj.payload && typeof obj.payload === 'object' ? obj.payload : obj;
+      const value = payload.cwd || payload.project_path || payload.projectPath || payload.workingDirectory || payload.working_directory;
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    } catch (_) { /* skip partial or non-JSON lines */ }
+  }
+  return '';
+}
 
 function projectPathFromJsonl(filePath) {
-  let text;
   let cacheKey;
+  let result = '';
   try {
     const stat = fs.statSync(filePath);
     cacheKey = `${stat.size}:${stat.mtimeMs}`;
     const cached = projectPathCache.get(filePath);
     if (cached?.key === cacheKey) return cached.value;
     if (isCompressedCodexTranscript(filePath)) {
-      text = readCompressedCodexTranscript(filePath).subarray(0, 256 * 1024).toString('utf8');
+      const decoded = readCompressedCodexTranscript(filePath);
+      result = projectPathFromJsonBuffer(decoded, 0, Math.min(PROJECT_PATH_HEAD_LIMIT, decoded.length));
     } else {
       const fd = fs.openSync(filePath, 'r');
       try {
-        const size = Math.min(256 * 1024, fs.fstatSync(fd).size);
-        const buffer = Buffer.alloc(size);
-        fs.readSync(fd, buffer, 0, size, 0);
-        text = buffer.toString('utf8');
+        const limit = Math.min(PROJECT_PATH_HEAD_LIMIT, fs.fstatSync(fd).size);
+        if (limit > 0) {
+          const initialLen = Math.min(PROJECT_PATH_INITIAL_READ, limit);
+          const initialRead = fs.readSync(fd, PROJECT_PATH_READ_BUFFER, 0, initialLen, 0);
+          if (initialRead >= limit || initialRead < initialLen) {
+            result = projectPathFromJsonBuffer(PROJECT_PATH_READ_BUFFER, 0, initialRead);
+          } else {
+            const lastNewline = PROJECT_PATH_READ_BUFFER.subarray(0, initialRead).lastIndexOf(0x0a);
+            if (lastNewline >= 0) {
+              result = projectPathFromJsonBuffer(PROJECT_PATH_READ_BUFFER, 0, lastNewline + 1);
+            }
+            if (!result) {
+              const buffer = Buffer.allocUnsafe(limit);
+              PROJECT_PATH_READ_BUFFER.copy(buffer, 0, 0, initialRead);
+              let read = initialRead;
+              while (read < limit) {
+                const count = fs.readSync(fd, buffer, read, limit - read, read);
+                if (!count) break;
+                read += count;
+              }
+              result = projectPathFromJsonBuffer(buffer, lastNewline >= 0 ? lastNewline + 1 : 0, read);
+            }
+          }
+        }
       } finally { fs.closeSync(fd); }
     }
   } catch (_) { return ''; }
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try {
-      const obj = JSON.parse(line);
-      const payload = obj.payload && typeof obj.payload === 'object' ? obj.payload : obj;
-      const value = payload.cwd || payload.project_path || payload.projectPath || payload.workingDirectory || payload.working_directory;
-      if (typeof value === 'string' && value.trim()) {
-        const result = value.trim();
-        projectPathCache.set(filePath, { key: cacheKey, value: result });
-        return result;
-      }
-    } catch (_) { /* skip partial or non-JSON lines */ }
-  }
-  projectPathCache.set(filePath, { key: cacheKey, value: '' });
-  return '';
+  projectPathCache.set(filePath, { key: cacheKey, value: result });
+  return result;
 }
 
 function normalizeProjectPath(value) {
@@ -192,13 +237,27 @@ function normalizeProjectPath(value) {
   return windows ? normalized.toLowerCase() : normalized;
 }
 
-function projectIdentity(value) {
-  const normalized = normalizeProjectPath(value);
-  if (!normalized) return {};
+// One spelling per path: the resolver remembers worktrees by it, so a trailing
+// slash or backslashes must not make a second key for the same directory.
+function spellProjectPath(value) {
+  const spelled = String(value || '').trim().replace(/\\/g, '/');
+  const normalized = normalizeProjectPath(spelled);
   const root = normalized === '/' || /^[a-z]:\/$/i.test(normalized);
-  let displayPath = String(value || '').trim().replace(/\\/g, '/');
-  if (!root) displayPath = displayPath.replace(/\/+$/, '');
-  const label = root ? (normalized === '/' ? '/' : `${normalized[0].toUpperCase()}:\\`) : displayPath.split('/').pop();
+  return { spelled: root ? spelled : spelled.replace(/\/+$/, ''), normalized, root };
+}
+
+// A directory's project is its repository: linked worktrees resolve to the
+// repository they were created from instead of naming a project each.
+function projectIdentity(value) {
+  const typed = spellProjectPath(value);
+  if (!typed.normalized) return {};
+  return projectIdentityFromPath(resolveProjectRoot(typed.spelled, typed.normalized));
+}
+
+function projectIdentityFromPath(value) {
+  const { spelled, normalized, root } = spellProjectPath(value);
+  if (!normalized) return {};
+  const label = root ? (normalized === '/' ? '/' : `${normalized[0].toUpperCase()}:\\`) : spelled.split('/').pop();
   return { projectId: hashKey('project', normalized), projectLabel: label };
 }
 
@@ -212,13 +271,21 @@ function lastJsonlTimestamp(filePath) {
   const cacheKey = `${stat.size}:${stat.mtimeMs}`;
   const cached = jsonlTimestampCache.get(filePath);
   if (cached?.key === cacheKey) return cached.value;
-  const tail = readFileTail(filePath);
-  if (isCompressedCodexTranscript(filePath) && !tail) return '';
-  const lines = tail.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const tail = readFileTailBuffer(filePath);
+  if (isCompressedCodexTranscript(filePath) && (!tail || tail.length === 0)) return '';
   let value = '';
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const timestamp = timestampFromJsonLine(lines[index]);
-    if (timestamp) { value = timestamp; break; }
+  if (tail && tail.length > 0) {
+    let end = tail.length;
+    while (end > 0) {
+      const newline = tail.lastIndexOf(0x0a, end - 1);
+      const lineStart = newline === -1 ? 0 : newline + 1;
+      let lineEnd = end;
+      if (lineEnd > lineStart && tail[lineEnd - 1] === 0x0d) lineEnd -= 1;
+      end = newline === -1 ? 0 : newline;
+      if (lineEnd <= lineStart) continue;
+      const timestamp = timestampFromJsonLine(tail.toString('utf8', lineStart, lineEnd));
+      if (timestamp) { value = timestamp; break; }
+    }
   }
   if (!value) value = stat.mtime.toISOString();
   jsonlTimestampCache.set(filePath, { key: cacheKey, value });
@@ -246,6 +313,7 @@ function fileSessionMetadata(sessionId, filePath, context, existing = {}) {
 // existing one-shot id-timestamp fallback.
 const SESSION_METADATA_RESOLVERS = new Map([
   ['antigravity', { resolve: antigravitySessionMetadata.resolveSessionMetadata, retryAfterTimestampFallback: true }],
+  ['catpaw', { resolve: catpawSessionMetadata.resolveSessionMetadata, retryAfterTimestampFallback: true }],
   ['claude', { resolve: claudeSessionMetadata.resolveSessionMetadata, retryAfterTimestampFallback: true }],
   ['codebuddy', { resolve: codebuddySession.resolveSessionMetadata, retryAfterTimestampFallback: true }],
   ['codex', { resolve: codexSession.resolveSessionMetadata, retryAfterTimestampFallback: true }],
@@ -384,18 +452,43 @@ function applyT3SessionParents(periods, home = os.homedir(), deps = {}, targets,
   const ids = new Map(children.map(session => [session, candidates(session)]));
   const nativeIds = [...new Set([...ids.values()].flat())];
   if (!nativeIds.length) return true;
-  const { facts: relations, status } = readT3SessionRelationResult(nativeIds, { ...deps, homeDir: home, useEnvRoot: deps.scopedHome !== true });
-  if (status === 'retryable') return false;
-  if (!relations.size) return true;
+  const { facts: relations, status, ownershipComplete, ambiguous, incompleteNativeIds, incompleteParentThreads } = readT3SessionRelationResult(nativeIds, {
+    ...deps, homeDir: home, useEnvRoot: deps.scopedHome !== true,
+    includeOwnershipStatus: Boolean(deps.completeT3ParentRows) || children.some(session => session.t3ThreadId || session.t3ParentLink)
+  });
   const links = new Map();
+  const ownershipIsComplete = session =>
+    ownershipComplete && !ids.get(session).some(id => incompleteNativeIds.has(id));
+  const parentReadIsComplete = (session, link) =>
+    ownershipIsComplete(session) && !incompleteParentThreads.has(link.threadId);
   for (const session of children) {
-    const matches = ids.get(session).map(id => relations.get(`${session.client}:${id}`)).filter(Boolean);
+    const nativeKeys = ids.get(session).map(id => `${session.client}:${id}`);
+    const matches = nativeKeys.map(key => relations.get(key)).filter(Boolean);
     const link = matches[0];
-    if (link && matches.every(fact => fact.threadId === link.threadId)) session.t3ThreadId = link.threadId;
+    const conflict = nativeKeys.some(key => ambiguous?.has(key))
+      || matches.some(fact => fact.threadId !== link.threadId);
+    if ((session.t3ThreadId || session.t3ParentLink)
+      && (conflict || (session.client !== 'antigravity' && nativeKeys.length && !link && ownershipIsComplete(session)))) {
+      revokeT3SessionLinks(session);
+      deps.revokedT3ThreadKeys?.add(`${session.client}:${session.sessionId}`);
+      continue;
+    }
+    if (conflict) continue;
+    if (link && matches.every(fact => fact.threadId === link.threadId)) {
+      const completeParentRead = parentReadIsComplete(session, link);
+      if (completeParentRead) deps.completeT3ParentRows?.add(session);
+      if (session.t3ParentLink && (session.t3ThreadId !== link.threadId || (!link.parentThreadId && completeParentRead))) {
+        delete session.parentSessionId;
+        delete session.parentClient;
+        delete session.t3ParentLink;
+      }
+      session.t3ThreadId = link.threadId;
+    }
     // Native links, including Codex reviews, take precedence over app links.
-    if (!session.parentSessionId && link?.parentThreadId
+    if ((!session.parentSessionId || session.t3ParentLink) && link?.parentThreadId
       && matches.every(fact => fact.parentThreadId === link.parentThreadId)) links.set(session, link);
   }
+  if (status === 'retryable') return false;
   if (!links.size) return true;
   // History is parent evidence, never an additional lookup target on a watch
   // tick. Build only the requested parent indexes, and only when a link needs
@@ -427,6 +520,9 @@ function applyT3SessionParents(periods, home = os.homedir(), deps = {}, targets,
     for (const session of sessions(period)) {
       const link = links.get(session);
       if (!link) continue;
+      const retainedParent = session.t3ParentLink
+        && period.sessions?.[`${session.parentClient || session.client}:${session.parentSessionId}`];
+      if (retainedParent?.t3ThreadId === link.parentThreadId) continue;
       local ||= index([evidencePeriods?.[name], period]);
       const key = `${link.parentClient}:${link.parentNativeId}`;
       let parent = local.native.get(key) || local.app.get(link.parentThreadId);
@@ -434,10 +530,18 @@ function applyT3SessionParents(periods, home = os.homedir(), deps = {}, targets,
         fallback ||= index([...Object.values(evidencePeriods || {}), ...Object.values(periods || {})]);
         parent = fallback.native.get(key) || fallback.app.get(link.parentThreadId);
       }
-      if (!parent || (parent.client === session.client && parent.sessionId === session.sessionId)) continue;
+      if (!parent || (parent.client === session.client && parent.sessionId === session.sessionId)) {
+        if (session.t3ParentLink && parentReadIsComplete(session, link)) {
+          delete session.parentSessionId;
+          delete session.parentClient;
+          delete session.t3ParentLink;
+        }
+        continue;
+      }
       session.parentSessionId = parent.sessionId;
       if (parent.client !== session.client) session.parentClient = parent.client;
       else delete session.parentClient;
+      session.t3ParentLink = true;
     }
   }
   return true;
@@ -485,9 +589,22 @@ function applySessionMetadata(periods, home, deps = {}) {
       if (session.client === 'codex' && meta.nativeSessionId) session.nativeSessionId = meta.nativeSessionId;
       // A catalog title is not evidence about transcript state or activity.
       if (meta.titleOnly === true) continue;
+      if (meta.lastUsedAt && (!session.lastUsedAt || Date.parse(meta.lastUsedAt) > Date.parse(session.lastUsedAt))) session.lastUsedAt = meta.lastUsedAt;
+      // A catalog can report the current context independently of its title.
+      // An explicit empty reading clears an earlier reading after compaction.
+      if (Object.hasOwn(meta, 'contextWindow')) {
+        const sessionContext = !meta.catalogOnly || shouldReadSessionContext(session.lastUsedAt, deps.now)
+          ? normalizeSessionContext(meta) : null;
+        Object.assign(session, sessionContext || { contextTokens: 0, contextWindow: 0 });
+      }
       if (meta.catalogOnly === true) {
+        // Antigravity supplies a turn reading independently of its title and
+        // workspace fields. Older catalogs may supply only the latter. A null
+        // reading is explicitly unknown and revokes an earlier completion.
+        if (typeof meta.turnEnded === 'boolean') session.turnEnded = meta.turnEnded;
+        else if (meta.turnEnded === null) delete session.turnEnded;
         // A summary may supply a missing workspace, but a decoded scan path
-        // remains authoritative. Catalog changes never clear turn state.
+        // remains authoritative.
         const sources = deps.catalogProjects?.[periodName];
         const owned = deps.catalogProjectRows?.has(session);
         if (meta.projectId && (!session.projectId || owned)) {
@@ -510,10 +627,10 @@ function applySessionMetadata(periods, home, deps = {}) {
         continue;
       }
       if (meta.startedAt && (!session.startedAt || Date.parse(meta.startedAt) < Date.parse(session.startedAt))) session.startedAt = meta.startedAt;
-      if (meta.lastUsedAt && (!session.lastUsedAt || Date.parse(meta.lastUsedAt) > Date.parse(session.lastUsedAt))) session.lastUsedAt = meta.lastUsedAt;
       if (meta.projectId) session.projectId = meta.projectId;
       if (meta.projectLabel) session.projectLabel = meta.projectLabel;
       if (meta.sessionKind) session.sessionKind = meta.sessionKind;
+      if (Object.prototype.hasOwnProperty.call(meta, 'latestModel')) session.latestModel = normalizeLatestModel(meta.latestModel, session.client);
       if (Object.prototype.hasOwnProperty.call(meta, 'promptCache')) session.promptCache = meta.promptCache;
       if (isSessionReasoningEffortClient(session.client) && Object.prototype.hasOwnProperty.call(meta, 'reasoningEffort')) {
         session.reasoningEffort = normalizeReasoningEffort(meta.reasoningEffort);
@@ -531,21 +648,6 @@ function applySessionMetadata(periods, home, deps = {}) {
       } else {
         delete session.turnEnded;
       }
-      // Occupancy is cleared rather than merely left alone when this tick read
-      // no valid pair, but only when the provider actually stated one. The two
-      // halves describe the transcript right now, so a pair the collector just
-      // watched go stale must not keep drawing a gauge: a DSH model switch
-      // zeroes the occupancy until the next usage chunk measures against the
-      // new window. A session the collector did not read at all (outside the
-      // read window) states nothing, and that must leave the record as it is —
-      // it is not a reading of zero.
-      const sessionContext = normalizeSessionContext(meta);
-      if (sessionContext) {
-        Object.assign(session, sessionContext);
-      } else if (Object.prototype.hasOwnProperty.call(meta, 'contextWindow')) {
-        session.contextTokens = 0;
-        session.contextWindow = 0;
-      }
     }
   }
   return deps.deferT3SessionParents || applyT3SessionParents(periods, home, deps);
@@ -560,6 +662,7 @@ module.exports = {
   // projects, and session kind in addition to timestamps.
   applySessionTimestamps: applySessionMetadata,
   projectIdentity,
+  projectIdentityFromPath,
   projectPathFromJsonl,
   sessionMetadataMap,
   sessionTimestampMap: sessionMetadataMap

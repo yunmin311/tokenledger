@@ -26,9 +26,18 @@ enum WidgetDesignTokens {
     static let dashboardTrendHeight: CGFloat = 34
     static let dividerOpacity = 0.14
     static let accent = Color.accentColor
-    static let chartBlue = Color(red: 115 / 255, green: 189 / 255, blue: 245 / 255)
-    static let number = Color(red: 243 / 255, green: 251 / 255, blue: 247 / 255)
-    static let muted = Color(red: 163 / 255, green: 173 / 255, blue: 187 / 255)
+
+    static func background(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 11 / 255, green: 12 / 255, blue: 14 / 255)
+            : Color(red: 246 / 255, green: 247 / 255, blue: 249 / 255)
+    }
+
+    static func chartBlue(for scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 115 / 255, green: 189 / 255, blue: 245 / 255)
+            : Color(red: 37 / 255, green: 99 / 255, blue: 235 / 255)
+    }
 }
 
 enum WidgetTrendChange {
@@ -415,27 +424,25 @@ enum WidgetFormat {
         let isJapanese = language == "ja" || language.hasPrefix("ja-")
         let isKorean = language == "ko" || language.hasPrefix("ko-")
         guard unitSystem == "localized", isChinese || isJapanese || isKorean else {
-            switch value {
-            case 1_000_000_000...: return String(format: "%.1fB", Double(value) / 1_000_000_000)
-            case 1_000_000...: return String(format: "%.1fM", Double(value) / 1_000_000)
-            case 1_000...: return String(format: "%.1fK", Double(value) / 1_000)
-            default: return value.formatted()
-            }
+            // A unit starts where the one below it would round to 1000.0.
+            let units: [(size: Double, suffix: String)] = [(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")]
+            guard let unit = units.first(where: { Double(value) >= $0.size * 0.99995 }) else { return value.formatted() }
+            return String(format: "%.1f", Double(value) / unit.size) + unit.suffix
         }
 
         let suffixes: [String]
         if isKorean {
-            suffixes = ["\u{B9CC}", "\u{C5B5}"]
+            suffixes = ["\u{B9CC}", "\u{C5B5}", "\u{C870}"]
         } else if isJapanese {
-            suffixes = ["\u{4E07}", "\u{5104}"]
+            suffixes = ["\u{4E07}", "\u{5104}", "\u{5146}"]
         } else {
             let simplified = language.hasPrefix("zh-hans")
                 || language == "zh-cn" || language.hasPrefix("zh-cn-")
                 || language == "zh-sg" || language.hasPrefix("zh-sg-")
                 || language == "zh-my" || language.hasPrefix("zh-my-")
-            suffixes = simplified ? ["\u{4E07}", "\u{4EBF}"] : ["\u{842C}", "\u{5104}"]
+            suffixes = simplified ? ["\u{4E07}", "\u{4EBF}", "\u{4E07}\u{4EBF}"] : ["\u{842C}", "\u{5104}", "\u{5146}"]
         }
-        let divisors: [Double] = [1e4, 1e8]
+        let divisors: [Double] = [1e4, 1e8, 1e12]
         let absolute = abs(Double(value))
         var unitIndex = -1
         for index in stride(from: divisors.count - 1, through: 0, by: -1) {
@@ -470,7 +477,17 @@ enum WidgetFormat {
 
     static func cost(_ usd: Double, presentation: WidgetPresentation) -> String {
         let converted = usd * presentation.currencyRate
-        return "\(presentation.currencySymbol)\(String(format: "%.2f", converted))"
+        // Yen and won costs use whole currency units, matching the app.
+        let decimals = currencyFractionDigits(presentation.currencyCode)
+        // Match convertUsd's six-decimal normalization before rounding cents.
+        if decimals == 2, converted.isFinite, let normalized = Double(String(format: "%.6f", converted)) {
+            let format = FloatingPointFormatStyle<Double>(locale: Locale(identifier: "en_US_POSIX"))
+                .grouping(.never)
+                .precision(.fractionLength(2))
+                .rounded(rule: .toNearestOrAwayFromZero)
+            return "\(presentation.currencySymbol)\(normalized.formatted(format))"
+        }
+        return "\(presentation.currencySymbol)\(String(format: "%.\(decimals)f", converted))"
     }
 
     // Only for a row the snapshot did not name. The app stamps displayName on
@@ -517,9 +534,29 @@ enum WidgetFormat {
         return "—"
     }
 
+    private static func currencyFractionDigits(_ currency: String?) -> Int {
+        switch currency?.uppercased() {
+        case "JPY", "KRW": 0
+        default: 2
+        }
+    }
+
     private static func quotaAmount(_ value: Double, currency: String?) -> String {
-        let amount = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), value)
-        return switch currency?.uppercased() {
+        let code = currency?.uppercased()
+        let format = "%.\(currencyFractionDigits(code))f"
+        let amount = String(format: format, locale: Locale(identifier: "en_US_POSIX"), value)
+        return switch code {
+        case "AUD": "A$\(amount)"
+        case "BRL": "R$\(amount)"
+        case "CAD": "CA$\(amount)"
+        case "CHF": "CHF \(amount)"
+        case "EUR": "€\(amount)"
+        case "GBP": "£\(amount)"
+        case "INR": "₹\(amount)"
+        case "JPY": "JP¥\(amount)"
+        case "SGD": "S$\(amount)"
+        case "TRY": "₺\(amount)"
+        case "KRW": "₩\(amount)"
         case "CNY": "¥\(amount)"
         case "USD": "$\(amount)"
         case "TWD": "NT$\(amount)"

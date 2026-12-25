@@ -102,6 +102,16 @@ test('motion keys preserve account and window identity without exposing labels',
   assert.notEqual(session, weekly);
 });
 
+test('motion keys keep anonymous Muse Web and Code separate without splitting other transport fallbacks', () => {
+  const museWeb = providerKey({ provider: 'muse', source: 'web' });
+  const museCode = providerKey({ provider: 'muse', source: 'cli' });
+  assert.notEqual(museWeb, museCode);
+
+  const codexOauth = providerKey({ provider: 'codex', accountKey: 'acct', source: 'oauth' });
+  const codexRpc = providerKey({ provider: 'codex', accountKey: 'acct', source: 'rpc' });
+  assert.equal(codexOauth, codexRpc);
+});
+
 test('renderer wires reset motion before app boot and respects reduced motion', () => {
   const html = fs.readFileSync(path.join(root, 'src/electron/renderer/index.html'), 'utf8');
   const app = fs.readFileSync(path.join(root, 'src/electron/renderer/app.js'), 'utf8');
@@ -116,7 +126,7 @@ test('renderer wires reset motion before app boot and respects reduced motion', 
   assert.ok(html.indexOf('<script src="limits/resetAnimator.js"></script>') < html.indexOf('<script src="app.js"></script>'));
   assert.match(app, /createLimitResetAnimator\(\{[\s\S]*?motion: limitResetMotionApi/);
   assert.match(app, /const resetMotionSnapshot = captureLimitResetMotion\(\);/);
-  assert.match(app, /els\.limitsPanel\.replaceChildren\(\.\.\.nodes\);\s*animateLimitResets\(resetMotionSnapshot\);/);
+  assert.match(app, /rendererDom\.reconcileChildren\(els\.limitsPanel, nodes\);\s*animateLimitResets\(resetMotionSnapshot\);/);
   assert.match(animator, /motion\.shouldAnimateReset\(previous, current\)/);
   assert.match(animator, /previous\.displayPercent === ''/);
   assert.match(animator, /const duration = motion\.durationMs\(from, to\);/);

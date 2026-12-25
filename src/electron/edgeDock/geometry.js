@@ -57,6 +57,10 @@ const EDGE_DOCK_METRICS = Object.freeze({
   bubbleRadius: 18,
   bubbleGap: 4,
   triggerDepth: 2,
+  // How far past the display edge an open rail still counts as hovered. A
+  // display beside the dock's edge lets the pointer slide over instead of
+  // stopping at the edge, so a small overshoot must not retract the rail.
+  overshootDepth: 24,
   screenMargin: 8
 });
 
@@ -84,8 +88,16 @@ function normalizeEdgeDockMode(value) {
   return EDGE_DOCK_MODES.includes(value) ? value : 'autoHide';
 }
 
+function normalizeEdgeDockTriggerRange(value) {
+  return value === 'handle' ? 'handle' : 'rail';
+}
+
 function normalizeEdgeDockSide(value) {
   return EDGE_DOCK_SIDES.includes(value) ? value : 'right';
+}
+
+function edgeDockSideForMode(settings = {}, allDisplays = settings.edgeDockAllDisplays === true) {
+  return normalizeEdgeDockSide(allDisplays ? settings.edgeDockAllDisplaysSide ?? settings.edgeDockSide : settings.edgeDockSide);
 }
 
 function normalizeEdgeDockOffset(value) {
@@ -125,10 +137,22 @@ function edgeDockScale(settings = {}) {
   return size === 'custom' ? normalizeEdgeDockCustomScale(settings?.edgeDockCustomScale) : EDGE_DOCK_SIZES[size];
 }
 
+// Missing/older settings retain the rail's fitted scale.
+function normalizeEdgeDockBubbleSize(value) {
+  return value === 'inherit' || Object.hasOwn(EDGE_DOCK_SIZES, value) ? value : 'inherit';
+}
+
+function edgeDockBubbleScale(settings = {}, railScale = edgeDockScale(settings)) {
+  const size = normalizeEdgeDockBubbleSize(settings.edgeDockBubbleSize);
+  return size === 'inherit' ? railScale : edgeDockScale({
+    edgeDockSize: size, edgeDockCustomScale: settings.edgeDockBubbleCustomScale
+  });
+}
+
 // Measured from the pointer's side rather than the dock's, so they stay put
 // whatever size the dock is drawn at: a larger dock should not open from
 // further away, nor a smaller one become harder to reach.
-const UNSCALED_METRICS = new Set(['wakeDepth', 'approachDepth', 'approachSlack', 'triggerDepth', 'screenMargin', 'edgeInset']);
+const UNSCALED_METRICS = new Set(['wakeDepth', 'approachDepth', 'approachSlack', 'triggerDepth', 'overshootDepth', 'screenMargin', 'edgeInset']);
 
 // Whole pixels, so every window keeps integer bounds. The handle's window keeps
 // the width AppKit will not clamp, and the handle stays wide enough to find.
@@ -149,6 +173,17 @@ function normalizeEdgeDockDisplayId(value) {
   if (value === null || value === undefined || value === '') return null;
   const id = String(value).trim();
   return id || null;
+}
+
+function normalizeEdgeDockDisplayPlacements(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value)
+    .filter(([id, placement]) => /^-?\d+$/.test(id) && placement && typeof placement === 'object' && !Array.isArray(placement))
+    .map(([id, { side, offset, floatingX }]) => [id, {
+      side: normalizeEdgeDockSide(side),
+      offset: normalizeEdgeDockOffset(offset),
+      floatingX: normalizeEdgeDockFloatingX(floatingX)
+    }]));
 }
 
 function rectContains(rect, point) {
@@ -335,6 +370,15 @@ function edgeDockTriggerBounds({ workArea, displayBounds, side, railBounds, metr
   return { x, y: railBounds.y, width: Math.max(metrics.triggerDepth, right - x), height: railBounds.height };
 }
 
+// The trigger strip extended outward past the display edge. It only keeps an
+// open rail; reaching it from the neighbouring display never reveals the rail.
+function edgeDockOvershootBounds({ side, triggerBounds, metrics = EDGE_DOCK_METRICS }) {
+  if (!triggerBounds) return null;
+  const depth = metrics.overshootDepth;
+  const x = normalizeEdgeDockSide(side) === 'left' ? triggerBounds.x - depth : triggerBounds.x;
+  return { x, y: triggerBounds.y, width: triggerBounds.width + depth, height: triggerBounds.height };
+}
+
 function edgeDockCellAt(point, railBounds, cellCount, metrics = EDGE_DOCK_METRICS) {
   if (!rectContains(railBounds, point)) return null;
   // Only the column around the marks counts. The rail runs flush to the screen
@@ -352,7 +396,7 @@ function edgeDockCellAt(point, railBounds, cellCount, metrics = EDGE_DOCK_METRIC
   return null;
 }
 
-function edgeDockBubbleBounds({ railBounds, cellIndex, height, workArea, side, metrics = EDGE_DOCK_METRICS }) {
+function edgeDockBubbleBounds({ railBounds, cellIndex, height, anchorHeight = height, workArea, side, metrics = EDGE_DOCK_METRICS }) {
   if (!railBounds || !workArea || !Number.isInteger(cellIndex)) return null;
   const bubbleHeight = Math.max(40, Math.round(Number(height) || 0));
   const layout = railBounds.cells || edgeDockCellLayout(null, cellKindsFrom(null, cellIndex + 1), metrics);
@@ -360,7 +404,8 @@ function edgeDockBubbleBounds({ railBounds, cellIndex, height, workArea, side, m
   const cellCenter = railBounds.y + top + (layout.heights[cellIndex] ?? metrics.cellHeight) / 2;
   const minY = workArea.y + metrics.screenMargin;
   const maxY = workArea.y + workArea.height - bubbleHeight - metrics.screenMargin;
-  const y = Math.round(Math.max(minY, Math.min(Math.max(minY, maxY), cellCenter - bubbleHeight / 2)));
+  const centeredHeight = Math.max(40, Math.round(Number(anchorHeight) || 0));
+  const y = Math.round(Math.max(minY, Math.min(maxY, cellCenter - centeredHeight / 2)));
   // The window carries the tail as well as the card, so it is wider than the
   // card by the tail length; the tail tip points at the cell's centre even when
   // the card itself had to be clamped to stay on screen.
@@ -585,6 +630,7 @@ module.exports = {
   edgeDockFittingScale,
   edgeDockHandleBounds,
   edgeDockHandleZones,
+  edgeDockOvershootBounds,
   edgeDockPeekBounds,
   edgeDockPlacementForDrop,
   edgeDockPollDelay,
@@ -592,14 +638,19 @@ module.exports = {
   edgeDockRefreshBounds,
   edgeDockRefreshCorridor,
   edgeDockScale,
+  edgeDockBubbleScale,
+  normalizeEdgeDockBubbleSize,
   edgeDockTriggerBounds,
   normalizeEdgeDockCustomScale,
   normalizeEdgeDockDisplayId,
+  normalizeEdgeDockDisplayPlacements,
   normalizeEdgeDockFloatingX,
   normalizeEdgeDockMode,
   normalizeEdgeDockOffset,
   normalizeEdgeDockSide,
+  edgeDockSideForMode,
   normalizeEdgeDockSize,
+  normalizeEdgeDockTriggerRange,
   railLength,
   rectContains,
   scaledEdgeDockMetrics,

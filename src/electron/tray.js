@@ -11,7 +11,7 @@ const {
 } = require('../shared/trayText');
 const { codexAccountDisplayLabel } = require('./renderer/accountIdentity');
 const { EDGE_DOCK_MODES, normalizeEdgeDockMode } = require('./edgeDock/geometry');
-const { normalizeNotchHoverAction } = require('./notch/controller');
+const { normalizeNotchHoverAction } = require('./notch/preferences.mts');
 const { translate: translateMessage } = require('./renderer/i18n');
 
 const ICON_PATH = path.join(__dirname, '..', '..', 'assets', 'icon.png');
@@ -216,6 +216,7 @@ function buildTrayIcon(options = {}) {
 
 function trayUsagePeriod(contentMode) {
   if (contentMode === 'tokensAll' || contentMode === 'costAll' || contentMode === 'bothAll') return 'allTime';
+  if (contentMode === 'tokensMonth' || contentMode === 'costMonth' || contentMode === 'bothMonth') return 'month';
   if (contentMode === 'tokens' || contentMode === 'cost' || contentMode === 'both') return 'today';
   return null;
 }
@@ -223,7 +224,7 @@ function trayUsagePeriod(contentMode) {
 function pickUsageTrayIconId(stats, contentMode = 'tokens', availableIconIds = []) {
   const periodKey = trayUsagePeriod(contentMode);
   if (!periodKey) return null;
-  const metric = contentMode === 'cost' || contentMode === 'costAll' ? 'cost' : 'tokens';
+  const metric = contentMode === 'cost' || contentMode === 'costMonth' || contentMode === 'costAll' ? 'cost' : 'tokens';
   return pickUsageProviderId(stats, metric, periodKey, availableIconIds);
 }
 
@@ -258,6 +259,9 @@ const TRAY_CONTENT_MENU_ITEMS = [
   ['tokens', 'trayMenu.content.todayTokens'],
   ['cost', 'trayMenu.content.todayCost'],
   ['both', 'trayMenu.content.todayBoth'],
+  ['tokensMonth', 'trayMenu.content.tokensMonth'],
+  ['costMonth', 'trayMenu.content.costMonth'],
+  ['bothMonth', 'trayMenu.content.bothMonth'],
   ['tokensAll', 'trayMenu.content.totalTokens'],
   ['costAll', 'trayMenu.content.totalCost'],
   ['bothAll', 'trayMenu.content.totalBoth'],
@@ -391,6 +395,11 @@ function buildTrayMenuTemplate(options = {}) {
         click: () => callback('onOpenView')(value)
       }))
     },
+    {
+      label: t('dashboard.menuLabel'),
+      click: callback('onOpenDashboard')
+    },
+    ...(state.recapYear ? [{ label: t('trayMenu.recap', { year: state.recapYear }), click: callback('onOpenRecap') }] : []),
     ...(codexItem ? [codexItem] : []),
     { type: 'separator' },
     {
@@ -457,6 +466,8 @@ function createTray({
   onRestartPluginsSafe,
   onPluginMenu,
   onOpenView,
+  onOpenDashboard,
+  onOpenRecap,
   onQuit,
   onRefresh,
   onSetTrayContent,
@@ -483,6 +494,8 @@ function createTray({
     onRestartPluginsSafe,
     onPluginMenu,
     onOpenView,
+    onOpenDashboard,
+    onOpenRecap,
     onQuit,
     onRefresh,
     onSetTrayContent,
@@ -565,6 +578,8 @@ function createTray({
       if (releasedPress) releasedPress.canceled = true;
       onCancelMouseDown?.();
     });
+  } else if (platform === 'win32') {
+    tray.isPointerOverIcon = (point) => pointInside(point, tray.getBounds());
   }
   tray.on('click', (_event, _bounds, position) => {
     // VoiceOver emits click then mouse-down, without mouse-up. Its activation
@@ -674,6 +689,7 @@ function popoverBounds(tray, popoverWidth, popoverHeight, options = {}) {
 }
 
 module.exports = {
+  DARWIN_TRAY_ICON_HEIGHT,
   SYSTEM_UI_THEME_CONFIRM_MS,
   SYSTEM_UI_THEME_SETTLE_MS,
   buildTrayIcon,
@@ -698,6 +714,7 @@ module.exports = {
   sortCodexAccountsForDisplay,
   trayIconOpaqueBounds,
   trayShowsTitle,
+  trayUsagePeriod,
   trimTrayIconPadding,
   windowsTrayIconHeight
 };

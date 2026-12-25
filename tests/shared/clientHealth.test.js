@@ -33,9 +33,13 @@ const {
   deriveClientHealth,
   deriveClientStatus,
   mergeClientActivityDays,
-  visibleDiagnosticRoots
+  visibleDiagnosticRoots,
+  watchIgnoreMatcher
 } = require('../../src/shared/collector');
 const { KNOWN_CLIENTS } = require('../../src/shared/clientTracking');
+const {
+  clientsForWatchPath, watchAttributionRootsForClients, watchClientRootsForClients
+} = require('../../src/shared/watchPolicy');
 const { createSelfSyncThrottle } = require('../../src/shared/selfSyncThrottle');
 const { applySessionUsageArchive } = require('../../src/shared/usage/sessionUsageArchive');
 const { aggregateDevices, mergeDeviceRecord, normalizeDeviceRecord } = require('../../src/shared/usage');
@@ -309,6 +313,7 @@ test('countOverall tallies by headline state', () => {
 // but this test stops a new client's root from being silently dropped on ingest.
 test('every source-root id the collector emits is in the allowlist', () => {
   const roots = clientSourceRoots(KNOWN_CLIENTS, {
+    antigravityAcpPaths: [path.resolve('tmp', 'antigravity-acp')],
     customScanPaths: { codex: [path.resolve('tmp', 'codex-extra')] }
   });
   const emitted = new Set();
@@ -331,15 +336,108 @@ test('every source-root id the collector emits is in the allowlist', () => {
   // come from files found on disk, `wsl-home` only appears on Windows with a
   // running distro, and CatPaw is both platform- and discovery-conditional —
   // `catpaw-data` is built only on darwin/win32, and `catpaw-db` only once an
-  // account database is actually found.
+  // account database is actually found. qodercn-db is accepted only for older
+  // device snapshots; current clients no longer probe it.
   const discoveryDependent = new Set([
-    'copilot-otel-exporter', 'hermes-profile', 'wsl-home', 'catpaw-data', 'catpaw-db'
+    'copilot-otel-exporter', 'hermes-profile', 'wsl-home', 'catpaw-data', 'catpaw-db', 'qodercn-db'
   ]);
   const checked = new Set([...emitted, 'antigravity-ide-source', 'antigravity-cli-data']);
   for (const id of CLIENT_SOURCE_CHECK_IDS) {
     if (discoveryDependent.has(id)) continue;
     assert.ok(checked.has(id), `${id} is in the allowlist but no client probes it`);
   }
+});
+
+test('Qoder watches exact Desktop migration ledgers and their WALs under the scanner roots', (t) => {
+  const homeDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tm-qoder-migration-')));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const xdg = path.join(homeDir, 'xdg-config');
+  const profiles = [
+    path.join(homeDir, 'Library', 'Application Support', 'com.qoder.stable'),
+    path.join(homeDir, 'AppData', 'Roaming', 'com.Qoder.stable'),
+    path.join(homeDir, '.config', 'com.qoder.beta'),
+    path.join(xdg, 'com.qoder.dev')
+  ];
+  const cnProfile = path.join(xdg, 'com.QoderCN.stable');
+  for (const dir of [...profiles, cnProfile, path.join(xdg, 'com.other.stable')]) fs.mkdirSync(dir, { recursive: true });
+  const cnDb = path.join(cnProfile, 'sessionMigration.sqlite');
+  fs.writeFileSync(cnDb, '');
+  const options = { homeDir, platform: 'linux', env: { XDG_CONFIG_HOME: xdg } };
+  const roots = clientSourceRoots('qoder,qodercn', options);
+  const dbs = profiles.map((dir) => path.join(dir, 'sessionMigration.sqlite'));
+  assert.deepEqual(roots.qoder.map(({ id }) => id), ['qoder-projects']);
+  assert.deepEqual(roots.qodercn.map(({ id }) => id), ['qodercn-projects']);
+  fs.writeFileSync(dbs[1], '');
+  assert.deepEqual(clientSourceChecks('qoder,qodercn', options), {
+    qoder: [{ id: 'qoder-projects', exists: false }],
+    qodercn: [{ id: 'qodercn-projects', exists: false }]
+  });
+  assert.deepEqual(clientDiagnosticRoots('qoder', options).qoder.map(({ id, exists }) => ({ id, exists })), [
+    { id: 'qoder-projects', exists: false }
+  ]);
+
+  const watchRoots = watchClientRootsForClients('qoder,qodercn', options);
+  const attribution = watchAttributionRootsForClients('qoder,qodercn', watchRoots, options);
+  const ignore = watchIgnoreMatcher('qoder', options);
+  assert.ok(!watchRoots.qoder.includes(cnProfile));
+  assert.deepEqual(clientsForWatchPath(cnDb, attribution), []);
+  assert.deepEqual(clientsForWatchPath(`${cnDb}-wal`, attribution), []);
+  for (const db of dbs) {
+    assert.equal(ignore(db), false);
+    assert.equal(ignore(`${db}-wal`), false);
+    assert.deepEqual(clientsForWatchPath(`${db}-wal`, attribution), ['qoder']);
+    assert.deepEqual(clientsForWatchPath(`${db}-shm`, attribution), []);
+    assert.equal(ignore(path.join(path.dirname(db), 'settings.json')), true);
+  }
+});
+
+test('a Qoder migration ledger linked into its projects tree keeps transcript watching', (t) => {
+  const homeDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tm-qoder-linked-ledger-')));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const projects = path.join(homeDir, '.qoder', 'projects');
+  const db = path.join(projects, 'linked.sqlite');
+  const profile = path.join(homeDir, '.config', 'com.qoder.stable');
+  const aliasDir = path.join(homeDir, 'xdg-alias');
+  fs.mkdirSync(projects, { recursive: true });
+  fs.mkdirSync(profile, { recursive: true });
+  fs.writeFileSync(db, '');
+  try {
+    fs.symlinkSync(db, path.join(profile, 'sessionMigration.sqlite'));
+    fs.symlinkSync(path.dirname(profile), aliasDir, 'junction');
+  } catch (error) {
+    if (error.code === 'EPERM') return t.skip('Symlinks require Windows Developer Mode or elevation');
+    throw error;
+  }
+
+  const options = { homeDir, platform: 'linux', env: { XDG_CONFIG_HOME: aliasDir } };
+  const roots = watchClientRootsForClients('qoder', options);
+  const attribution = watchAttributionRootsForClients('qoder', roots, options);
+  const transcript = path.join(projects, 'fixture', 'session.jsonl');
+  assert.equal(watchIgnoreMatcher('qoder', options)(transcript), false);
+  assert.deepEqual(clientsForWatchPath(transcript, attribution), ['qoder']);
+  assert.deepEqual(clientsForWatchPath(`${db}-wal`, attribution), ['qoder']);
+  assert.deepEqual(new Set(roots.qoder), new Set([projects, profile]));
+});
+
+test('a symlinked Qoder custom root prunes dependencies unless it is a built-in source', (t) => {
+  const homeDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tm-qoder-custom-root-')));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const target = path.join(homeDir, 'real-qoder-config');
+  const alias = path.join(homeDir, 'linked-qoder-config');
+  const projects = path.join(target, 'projects');
+  fs.mkdirSync(projects, { recursive: true });
+  fs.symlinkSync(target, alias, 'junction');
+
+  const options = { homeDir, env: {}, customScanPaths: { qoder: [path.join(alias, 'projects')] } };
+  const dependency = path.join(projects, 'node_modules', 'session.jsonl');
+  const transcript = path.join(projects, 'workspace', 'session.jsonl');
+  assert.deepEqual(watchClientRootsForClients('qoder', options).qoder, [projects]);
+  const ignored = watchIgnoreMatcher('qoder', options);
+  assert.equal(ignored?.(dependency) ?? false, true);
+  assert.equal(ignored(transcript), false);
+
+  const builtIn = watchIgnoreMatcher('qoder', { ...options, env: { QODER_CONFIG_DIR: alias } });
+  assert.equal(builtIn?.(dependency) ?? false, false);
 });
 
 test('senpi watches the OmO tree and the legacy senpi root, and the agent dir replaces only the latter', () => {
@@ -406,6 +504,9 @@ test('Claude source roots follow CLAUDE_CONFIG_DIR like tokscale', () => {
 test('the default Cursor cache stays home-relative while Antigravity follows the config dir', () => {
   const homeDir = 'C:\\Users\\alice';
   const appData = 'C:\\Users\\alice\\AppData\\Roaming';
+  const configAppData = process.platform === 'win32'
+    ? (require('../../src/shared/windowsKnownFolders').nativeWindowsFolders().roaming || appData)
+    : appData;
   const env = { APPDATA: appData };
   const roots = clientSourceRoots('cursor,antigravity', { homeDir, platform: 'win32', env });
 
@@ -415,15 +516,23 @@ test('the default Cursor cache stays home-relative while Antigravity follows the
   }]);
   assert.deepEqual(roots.antigravity, [{
     id: 'tokscale-antigravity-cache',
-    dir: path.join(appData, 'tokscale', 'antigravity-cache')
+    dir: path.join(configAppData, 'tokscale', 'antigravity-cache')
   }, {
     id: 'antigravity-extension-data',
     dir: path.join(homeDir, '.gemini', 'antigravity', 'conversations')
+  }, {
+    id: 'antigravity-extension-data',
+    dir: path.win32.join(homeDir, '.gemini', 'antigravity-ide', 'conversations'),
+    optional: true
+  }, {
+    id: 'antigravity-extension-data',
+    dir: path.win32.join(homeDir, '.gemini', 'antigravity-insiders', 'conversations'),
+    optional: true
   }]);
   // The sync lock lives inside the Antigravity cache, so it has to move with it.
   assert.equal(
     antigravitySyncLockPath(homeDir, env, 'win32'),
-    path.join(appData, 'tokscale', 'antigravity-cache', 'sync.lock')
+    path.join(configAppData, 'tokscale', 'antigravity-cache', 'sync.lock')
   );
 });
 
@@ -445,6 +554,14 @@ test('TOKSCALE_CONFIG_DIR moves both self-synced caches', () => {
   }, {
     id: 'antigravity-extension-data',
     dir: path.join(homeDir, '.gemini', 'antigravity', 'conversations')
+  }, {
+    id: 'antigravity-extension-data',
+    dir: path.win32.join(homeDir, '.gemini', 'antigravity-ide', 'conversations'),
+    optional: true
+  }, {
+    id: 'antigravity-extension-data',
+    dir: path.win32.join(homeDir, '.gemini', 'antigravity-insiders', 'conversations'),
+    optional: true
   }]);
 });
 
@@ -553,6 +670,10 @@ test('MiniMax Code watches every runtime store and the headless captures', () =>
     const custom = path.join(homeDir, 'custom-data');
     const overridden = clientSourceRoots('mcode', { homeDir, env: { ...env, MAVIS_DATA_DIR: custom } }).mcode;
     assert.deepEqual(overridden.slice(0, 1), [{ id: 'mcode-sessions', dir: path.join(custom, 'v2', 'sessions') }]);
+
+    const relocated = path.join(homeDir, 'relocated-minimax');
+    const withCustom = clientSourceRoots('mcode', { ...options, customScanPaths: { mcode: [relocated] } }).mcode;
+    assert.deepEqual(withCustom.slice(-1), [{ id: 'custom-scan-path', dir: relocated, custom: true }]);
   } finally {
     fs.rmSync(homeDir, { recursive: true, force: true });
     fs.rmSync(elsewhere, { recursive: true, force: true });
@@ -566,7 +687,10 @@ test('source observations keep exact files, optional roots and WSL health in syn
   os.homedir = () => homeDir;
   delete process.env.GEMINI_CLI_HOME;
   try {
-    const options = { homeDir, platform: process.platform, env: {}, wslDetected: ['hermes'] };
+    // On Windows the tokscale config root comes from the native Roaming folder,
+    // not the stubbed home, so name it here to keep the cache check hermetic.
+    const env = { TOKSCALE_CONFIG_DIR: path.join(homeDir, '.config', 'tokscale') };
+    const options = { homeDir, platform: process.platform, env, wslDetected: ['hermes'] };
     const dbDir = path.join(homeDir, '.zcode', 'cli', 'db');
     const capture = path.join(homeDir, '.config', 'tokscale', 'headless', 'codex');
     fs.mkdirSync(dbDir, { recursive: true });
@@ -614,6 +738,26 @@ test('source observations keep exact files, optional roots and WSL health in syn
   }
 });
 
+test('Copilot and CodeBuddy source roots follow the injected platform and AppData', () => {
+  const homeDir = path.resolve('fixture-home');
+  const env = {
+    APPDATA: path.join(homeDir, 'roaming'),
+    LOCALAPPDATA: path.join(homeDir, 'local')
+  };
+  const rootsFor = (platform) => clientSourceRoots('copilot,codebuddy', { homeDir, platform, env });
+  const workspace = path.join(env.APPDATA, 'Code', 'User', 'workspaceStorage');
+  const windowsLogs = path.join(env.LOCALAPPDATA, 'CodeBuddyExtension', 'Logs');
+  const windows = rootsFor('win32');
+  assert.ok(windows.copilot.some(({ dir }) => dir === workspace));
+  assert.ok(windows.codebuddy.some(({ dir }) => dir === windowsLogs));
+
+  const mac = rootsFor('darwin');
+  const macLogs = path.join(homeDir, 'Library', 'Application Support', 'CodeBuddyExtension', 'Logs');
+  assert.ok(mac.codebuddy.some(({ dir }) => dir === macLogs));
+  assert.ok(!mac.copilot.some(({ dir }) => dir === workspace));
+  assert.ok(!mac.codebuddy.some(({ dir }) => dir === windowsLogs));
+});
+
 test('labelling roots keeps diagnostics separate from watcher roots', () => {
   const roots = clientSourceRoots(KNOWN_CLIENTS);
   const candidates = clientWatchCandidates(KNOWN_CLIENTS);
@@ -621,8 +765,9 @@ test('labelling roots keeps diagnostics separate from watcher roots', () => {
   for (const [client, dirs] of Object.entries(candidates)) {
     const expected = roots[client]
       .filter((root) => (
-        !(client === 'copilot' && root.id === 'copilot-otel')
+        !(client === 'copilot' && ['copilot-otel', 'copilot-session-state'].includes(root.id))
         && root.id !== 'kiro-ide-globalstorage'
+        && !(client === 'amp' && root.id === 'amp-threads' && root.optional)
       ))
       .map((root) => root.dir);
     if (client === 'senpi') {
@@ -638,11 +783,11 @@ test('labelling roots keeps diagnostics separate from watcher roots', () => {
 // variant per platform and only one of them can exist, so reporting four checks
 // with three absent would read as breakage on a healthy machine.
 test('clientSourceChecks collapses same-kind roots into one entry', () => {
-  const checks = clientSourceChecks('copilot,zed,cline,antigravity');
+  const checks = clientSourceChecks('copilot,zed,cline,antigravity', { antigravityAcpPaths: [] });
   const ids = (client) => checks[client].map((check) => check.id);
   // The desktop and CLI databases are distinct sources, not same-kind variants:
   // both can exist at once, so each reports its own check.
-  assert.deepEqual(ids('copilot'), ['copilot-otel', 'copilot-data', 'copilot-session-store', 'vscode-workspace-storage', 'vscode-empty-window-sessions']);
+  assert.deepEqual(ids('copilot'), ['copilot-otel', 'copilot-session-state', 'copilot-data', 'copilot-session-store', 'vscode-workspace-storage', 'vscode-empty-window-sessions']);
   assert.deepEqual(ids('zed'), ['zed-threads']);
   assert.deepEqual(ids('cline'), ['cline-tasks', 'cline-cli-sessions']);
   // The extension database is a direct parser source alongside the synced IDE
@@ -662,63 +807,41 @@ test('Kilo source health covers its CLI database and extension tasks', () => {
   );
 });
 
-test('Qoder CN source health requires local.db, not only its watch parent', () => {
+test('Qoder CN source health checks only current JSONL projects', () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-qodercn-health-'));
-  const dbPath = path.join(tempRoot, 'cache', 'db', 'local.db');
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const projectsPath = path.join(tempRoot, 'projects');
-  const previousDb = process.env.TOKEN_MONITOR_QODER_CN_DB_PATH;
-  const previousProjects = process.env.TOKEN_MONITOR_QODER_CN_PROJECTS_PATH;
-  process.env.TOKEN_MONITOR_QODER_CN_DB_PATH = dbPath;
-  process.env.TOKEN_MONITOR_QODER_CN_PROJECTS_PATH = projectsPath;
+  const options = { homeDir: tempRoot, env: {
+    TOKEN_MONITOR_QODER_CN_DB_PATH: path.join(tempRoot, 'retired', 'local.db'),
+    TOKEN_MONITOR_QODER_CN_PROJECTS_PATH: projectsPath
+  } };
   try {
-    const roots = clientSourceRoots('qodercn').qodercn;
-    assert.equal(roots[0].dir, path.dirname(dbPath));
-    assert.equal(roots[0].sourcePath, dbPath);
-    // The DB check keys on the file, not its watch parent, so an empty
-    // SharedClientCache tree is never mistaken for an install; the transcript
-    // tree is a second, alternative source for 2026-09+ builds.
-    assert.deepEqual(clientSourceChecks('qodercn').qodercn, [
-      { id: 'qodercn-db', exists: false },
-      { id: 'qodercn-projects', exists: false }
-    ]);
-    // A database-less build is still detected through its JSONL projects tree.
-    fs.mkdirSync(projectsPath, { recursive: true });
-    assert.deepEqual(clientSourceChecks('qodercn').qodercn, [
-      { id: 'qodercn-db', exists: false },
-      { id: 'qodercn-projects', exists: true }
-    ]);
-  } finally {
-    if (previousDb === undefined) delete process.env.TOKEN_MONITOR_QODER_CN_DB_PATH;
-    else process.env.TOKEN_MONITOR_QODER_CN_DB_PATH = previousDb;
-    if (previousProjects === undefined) delete process.env.TOKEN_MONITOR_QODER_CN_PROJECTS_PATH;
-    else process.env.TOKEN_MONITOR_QODER_CN_PROJECTS_PATH = previousProjects;
-    fs.rmSync(tempRoot, { recursive: true, force: true });
-  }
+    const roots = clientSourceRoots('qodercn', options).qodercn;
+    assert.deepEqual(roots.map(root => root.id), ['qodercn-projects']);
+    assert.equal(roots[0].dir, projectsPath);
+    assert.deepEqual(clientSourceChecks('qodercn', options).qodercn, [{ id: 'qodercn-projects', exists: false }]);
+    fs.mkdirSync(projectsPath);
+    assert.deepEqual(clientSourceChecks('qodercn', options).qodercn, [{ id: 'qodercn-projects', exists: true }]);
+  } finally { fs.rmSync(tempRoot, { recursive: true, force: true }); }
 });
 
 test('Qoder CN roots honor the injected environment over process globals', () => {
-  const roots = clientSourceRoots('qodercn', {
-    homeDir: '/inject',
-    platform: 'darwin',
-    env: {
-      TOKEN_MONITOR_QODER_CN_DB_PATH: '/inject/cn/local.db',
-      TOKEN_MONITOR_QODER_CN_PROJECTS_PATH: '/inject/cn/projects'
-    }
-  }).qodercn;
-  assert.equal(roots[0].sourcePath, path.resolve('/inject/cn/local.db'));
-  assert.equal(roots[1].id, 'qodercn-projects');
-  assert.equal(roots[1].dir, path.resolve('/inject/cn/projects'));
+  const roots = clientSourceRoots('qodercn', { homeDir: '/inject', platform: 'darwin',
+    env: { TOKEN_MONITOR_QODER_CN_PROJECTS_PATH: '/inject/cn/projects' } }).qodercn;
+  assert.equal(roots[0].id, 'qodercn-projects');
+  assert.equal(roots[0].dir, path.resolve('/inject/cn/projects'));
 });
 
 test('diagnostic roots expose antigravity native sources without treating them as watch roots', () => {
-  const diagnostics = clientDiagnosticRoots('antigravity').antigravity;
+  const options = { antigravityAcpPaths: [] };
+  const diagnostics = clientDiagnosticRoots('antigravity', options).antigravity;
   assert.deepEqual(diagnostics.map(({ id }) => id), [
     'antigravity-ide-source',
     'antigravity-ide-source',
     'antigravity-ide-source',
     'antigravity-cli-data',
     'tokscale-antigravity-cache',
+    'antigravity-extension-data',
+    'antigravity-extension-data',
     'antigravity-extension-data'
   ]);
   assert.deepEqual(
@@ -732,8 +855,8 @@ test('diagnostic roots expose antigravity native sources without treating them a
     assert.equal(typeof root.exists, 'boolean');
   }
   assert.deepEqual(
-    clientWatchCandidates('antigravity').antigravity,
-    clientSourceRoots('antigravity').antigravity.map(({ dir }) => dir),
+    clientWatchCandidates('antigravity', options).antigravity,
+    clientSourceRoots('antigravity', options).antigravity.map(({ dir }) => dir),
     'the native source roots add diagnostics, not duplicate watches'
   );
 });
@@ -1197,4 +1320,132 @@ test('aggregateDevices carries health per device and never rolls it up', () => {
   // A top-level rollup is the one shape that would reach /api/public/stats,
   // which drops `devices` and spreads everything else.
   assert.equal(Object.hasOwn(aggregate, 'clientHealth'), false);
+});
+
+
+test('older devices can still upload retired Qoder CN database health checks', () => {
+  const source = { state: 'detected', detectedCount: 1, checkedCount: 2,
+    checks: [{ id: 'qodercn-db', exists: true }, { id: 'qodercn-projects', exists: false }] };
+  const health = normalizeClientHealth({ clients: { qodercn: { ...core(), source } } });
+  assert.deepEqual(health.clients.qodercn.source.checks, source.checks);
+});
+
+test('Junie and OpenCodeReview source checks and watches follow their separate session trees', (t) => {
+  const homeDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tm-review-sources-')));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const options = { homeDir, env: { XDG_DATA_HOME: path.join(homeDir, 'xdg') } };
+  const clients = 'junie,opencodereview';
+  const junie = path.join(homeDir, '.junie', 'sessions');
+  const review = path.join(homeDir, '.opencodereview', 'sessions');
+  fs.mkdirSync(path.join(junie, 'session'), { recursive: true });
+  fs.mkdirSync(path.join(review, 'nested', 'session'), { recursive: true });
+  assert.deepEqual(clientWatchCandidates(clients, options), { junie: [junie], opencodereview: [review] });
+  assert.deepEqual(clientSourceChecks(clients, options), {
+    junie: [{ id: 'junie-sessions', exists: true }],
+    opencodereview: [{ id: 'opencodereview-sessions', exists: true }]
+  });
+  const ignored = watchIgnoreMatcher(clients, options);
+  assert.equal(ignored(path.join(junie, 'session', 'events.jsonl')), false);
+  assert.equal(ignored(path.join(junie, 'session', 'other.jsonl')), true);
+  assert.equal(ignored(path.join(review, 'nested', 'session', 'run.jsonl')), false);
+  assert.equal(ignored(path.join(review, 'nested', 'session', 'config.json')), true);
+});
+
+test('Raven and Augment Code watches match their Tokscale source roots', (t) => {
+  const homeDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tm-raven-augment-')));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const clients = 'raven,augment';
+  const defaultRaven = path.join(homeDir, '.raven', 'telemetry');
+  const override = path.join(homeDir, 'raven data');
+  const raven = path.join(override, 'telemetry');
+  const augment = path.join(homeDir, '.augment', 'sessions');
+  const options = { homeDir, env: { RAVEN_HOME: override, XDG_DATA_HOME: path.join(homeDir, 'xdg') } };
+  for (const dir of [defaultRaven, raven, path.join(augment, 'nested')]) fs.mkdirSync(dir, { recursive: true });
+
+  assert.deepEqual(clientWatchCandidates(clients, options), { raven: [raven], augment: [augment] });
+  assert.deepEqual(clientWatchCandidates(clients, { ...options, env: { RAVEN_HOME: '   ' } }),
+    { raven: [defaultRaven], augment: [augment] });
+  assert.deepEqual(clientSourceChecks(clients, options), {
+    raven: [{ id: 'raven-telemetry', exists: true }],
+    augment: [{ id: 'augment-sessions', exists: true }]
+  });
+
+  const ignored = watchIgnoreMatcher(clients, options);
+  assert.equal(ignored(path.join(raven, 'usage-2026-10-10.jsonl')), false);
+  assert.equal(ignored(path.join(raven, 'usage-backup.jsonl')), true);
+  assert.equal(ignored(path.join(raven, 'nested', 'usage-2026-10-10.jsonl')), true);
+  assert.equal(ignored(path.join(augment, 'nested', 'session.json')), false);
+  assert.equal(ignored(path.join(augment, 'nested', 'session.json.bak')), true);
+});
+
+test('Grok source checks and watches follow GROK_HOME and keep legacy and agent-host session rules separate', (t) => {
+  const homeDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tm-grok-sources-')));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  // Name GROK_HOME `agent-host` to ensure legacy `sessions/` is never
+  // misclassified by parent directory basename.
+  const grokHome = path.join(homeDir, 'agent-host');
+  const legacySessions = path.join(grokHome, 'sessions');
+  const agentHostSessions = path.join(grokHome, 'agent-host', 'sessions');
+  fs.mkdirSync(path.join(agentHostSessions, 'sess-1'), { recursive: true });
+  const options = { homeDir, env: { GROK_HOME: grokHome } };
+
+  const checks = clientSourceChecks('grok', options).grok;
+  assert.deepEqual(checks, [
+    { id: 'grok-sessions', exists: true },
+    { id: 'grok-unified-log', exists: false }
+  ]);
+  // Absent optional agent-host root stays hidden from visible diagnostics until created.
+  const blankHomeOptions = { homeDir, env: {} };
+  assert.ok(!visibleDiagnosticRoots('grok', blankHomeOptions).grok.some(({ dir }) => dir.includes('agent-host')));
+  assert.ok(visibleDiagnosticRoots('grok', options).grok.some(({ dir }) => dir === agentHostSessions));
+
+  fs.mkdirSync(path.join(legacySessions, 'proj', 'sess-legacy'), { recursive: true });
+  const ignored = watchIgnoreMatcher('grok', options);
+  assert.equal(ignored(path.join(agentHostSessions, 'sess-1', 'usage.json')), false);
+  assert.equal(ignored(path.join(agentHostSessions, 'sess-1', 'meta.json')), false);
+  assert.equal(ignored(path.join(agentHostSessions, 'sess-1', 'grok-session-model')), false);
+  assert.equal(ignored(path.join(agentHostSessions, 'sess-1', 'updates.jsonl')), true);
+  assert.equal(ignored(path.join(legacySessions, 'proj', 'sess-legacy', 'updates.jsonl')), false);
+  assert.equal(ignored(path.join(legacySessions, 'proj', 'sess-legacy', 'usage.json')), true);
+});
+
+test('Copilot source roots, watch policy, and OTel exporter follow COPILOT_HOME with blank fallback', (t) => {
+  const homeDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tm-copilot-home-')));
+  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+  const customHome = path.join(homeDir, 'custom-copilot');
+  const insideOtel = path.join(customHome, 'otel', 'spans.jsonl');
+  const outsideExporter = path.join(homeDir, 'external', 'otel.jsonl');
+  fs.mkdirSync(path.join(customHome, 'otel'), { recursive: true });
+  fs.mkdirSync(path.join(customHome, 'session-state', 'sess-1'), { recursive: true });
+  fs.mkdirSync(path.dirname(outsideExporter), { recursive: true });
+
+  const { copilotExporterWatch } = require('../../src/shared/clientSources');
+  const { watchClientRootsForClients, watchAttributionRootsForClients, clientsForWatchPath } = require('../../src/shared/watchPolicy');
+
+  const customEnv = { COPILOT_HOME: customHome, COPILOT_OTEL_FILE_EXPORTER_PATH: insideOtel };
+  const customOptions = { homeDir, env: customEnv };
+  const customRoots = clientSourceRoots('copilot', customOptions).copilot;
+  assert.equal(customRoots.find(({ id }) => id === 'copilot-otel').dir, path.join(customHome, 'otel'));
+  assert.equal(customRoots.find(({ id }) => id === 'copilot-session-state').dir, path.join(customHome, 'session-state'));
+  assert.equal(customRoots.find(({ id }) => id === 'copilot-data').dir, customHome);
+  assert.equal(customRoots.find(({ id }) => id === 'copilot-session-store').sourcePath, path.join(customHome, 'session-store.db'));
+  // An exporter inside $COPILOT_HOME/otel is already covered recursively.
+  assert.equal(copilotExporterWatch(homeDir, customEnv), null);
+  assert.equal(customRoots.some(({ id }) => id === 'copilot-otel-exporter'), false);
+
+  const externalEnv = { COPILOT_HOME: customHome, COPILOT_OTEL_FILE_EXPORTER_PATH: outsideExporter };
+  assert.equal(copilotExporterWatch(homeDir, externalEnv)?.file, outsideExporter);
+
+  const watchRoots = watchClientRootsForClients('copilot', customOptions);
+  assert.ok(watchRoots.copilot.includes(customHome));
+  const attribution = watchAttributionRootsForClients('copilot', watchRoots, customOptions);
+  const ignored = watchIgnoreMatcher('copilot', customOptions);
+  assert.deepEqual(clientsForWatchPath(insideOtel, attribution, { copilot: ignored }), ['copilot']);
+  assert.deepEqual(clientsForWatchPath(path.join(customHome, 'session-state', 'sess-1', 'events.jsonl'), attribution, { copilot: ignored }), ['copilot']);
+  assert.deepEqual(clientsForWatchPath(path.join(customHome, 'data.db-wal'), attribution, { copilot: ignored }), ['copilot']);
+  assert.deepEqual(clientsForWatchPath(path.join(customHome, 'unrelated.txt'), attribution, { copilot: ignored }), []);
+
+  // Blank/whitespace COPILOT_HOME falls back to ~/.copilot.
+  const blankRoots = clientSourceRoots('copilot', { homeDir, env: { COPILOT_HOME: '   ' } }).copilot;
+  assert.equal(blankRoots.find(({ id }) => id === 'copilot-data').dir, path.join(homeDir, '.copilot'));
 });

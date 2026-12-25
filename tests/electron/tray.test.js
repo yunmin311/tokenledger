@@ -16,8 +16,8 @@ const {
   runTrayMenuAction,
   shouldUseTemplateTrayIcon,
   sortCodexAccountsForDisplay
-} = require('../../src/electron/tray');
-const { translate } = require('../../src/electron/renderer/i18n');
+} = require('../helpers/trayWithElectronStub');
+const { LANGUAGE_OPTIONS, MESSAGES, translate } = require('../../src/electron/renderer/i18n');
 const {
   compactLimitSelection,
   isBarsTrayIconMode,
@@ -28,8 +28,7 @@ const {
   pickRecentUsageActivity,
   pickRecentUsageProviderId,
   pickWorstLimitProvider,
-  trayShowsTitle,
-  usageSessionActivityTimestampMs
+  trayShowsTitle
 } = require('../../src/shared/trayText');
 
 const stats = {
@@ -37,6 +36,10 @@ const stats = {
     today: {
       clients: { claude: 10, codex: 25 },
       clientCosts: { claude: 0.5, codex: 0.2 }
+    },
+    month: {
+      clients: { claude: 50, codex: 75 },
+      clientCosts: { claude: 1.5, codex: 1.2 }
     },
     allTime: {
       clients: { claude: 100, codex: 40 },
@@ -129,8 +132,8 @@ test('recent usage provider follows the newest valid session timestamp', () => {
   assert.equal(pickRecentUsageProviderId({ periods: { today: {} } }), null);
 });
 
-test('recent usage provider includes the local Reasonix native session view', () => {
-  const recentStats = {
+test('pickRecentUsageActivity ignores retired Reasonix native sessions', () => {
+  const stats = {
     periods: {
       today: {
         sessions: {
@@ -145,47 +148,14 @@ test('recent usage provider includes the local Reasonix native session view', ()
           lastMessageAt: '2026-08-12T10:05:00.000Z',
           lastUsedAt: '2026-08-12T10:06:00.000Z'
         }
-      },
-      month: {},
-      allTime: {}
-    }
-  };
-
-  recentStats.localRecentUsageActivity = pickRecentUsageActivity(recentStats);
-  assert.equal(pickRecentUsageProviderId(recentStats), 'reasonix');
-  assert.equal(pickRecentUsageProviderId(recentStats, ['claude', 'reasonix']), 'reasonix');
-});
-
-test('Reasonix title metadata cannot masquerade as recent activity', () => {
-  const renamedReasonix = {
-    client: 'reasonix',
-    createdAt: '2026-08-12T09:00:00.000Z',
-    lastUsedAt: '2026-08-12T10:05:00.000Z',
-    updatedAt: '2026-08-12T10:05:00.000Z'
-  };
-  assert.equal(
-    usageSessionActivityTimestampMs(renamedReasonix, 'native'),
-    Date.parse('2026-08-12T09:00:00.000Z')
-  );
-
-  const statsAfterRename = {
-    periods: {
-      today: {
-        sessions: {
-          'claude:active': { client: 'claude', lastUsedAt: '2026-08-12T10:00:00.000Z' }
-        }
       }
-    },
-    nativeSessions: {
-      today: {},
-      month: {},
-      allTime: { 'reasonix:renamed': renamedReasonix }
     }
   };
-  assert.equal(pickRecentUsageActivity(statsAfterRename)?.provider, 'claude');
 
-  statsAfterRename.nativeSessions.allTime['reasonix:renamed'].lastMessageAt = '2026-08-12T10:10:00.000Z';
-  assert.equal(pickRecentUsageActivity(statsAfterRename)?.provider, 'reasonix');
+  assert.deepEqual(pickRecentUsageActivity(stats), {
+    provider: 'claude',
+    timestampMs: Date.parse('2026-08-12T10:00:00.000Z')
+  });
 });
 
 test('fallback tray icon source stays transparent and high-resolution', () => {
@@ -388,13 +358,13 @@ test('Linux tray exports current menu state and skips unchanged D-Bus rebuilds',
   state = { ...state, codexSwitching: true };
   tray.refreshContextMenu();
   assert.equal(calls.contextMenus.length, 4);
-  assert.equal(calls.contextMenus[3].template[2].submenu.every((item) => item.enabled === false), true);
+  assert.equal(calls.contextMenus[3].template[3].submenu.every((item) => item.enabled === false), true);
 
   state = { ...state, activeCodexAccountId: 'two', codexSwitching: false };
   tray.refreshContextMenu();
   assert.equal(calls.contextMenus.length, 5);
   assert.deepEqual(
-    calls.contextMenus[4].template[2].submenu.map((item) => item.checked),
+    calls.contextMenus[4].template[3].submenu.map((item) => item.checked),
     [false, true]
   );
 
@@ -415,8 +385,8 @@ test('Linux tray exports current menu state and skips unchanged D-Bus rebuilds',
     settingsMenu[1].submenu.find((item) => item.label === 'Projects').enabled,
     false
   );
-  assert.doesNotMatch(JSON.stringify(settingsMenu[2]), /one@example\.com|three@example\.com|two@example\.com/);
-  assert.deepEqual(settingsMenu[2].submenu.map((item) => item.checked), [false, true]);
+  assert.doesNotMatch(JSON.stringify(settingsMenu[3]), /one@example\.com|three@example\.com|two@example\.com/);
+  assert.deepEqual(settingsMenu[3].submenu.map((item) => item.checked), [false, true]);
 
   tray.destroyed = true;
   state = { ...state, refreshing: true };
@@ -518,6 +488,7 @@ test('tray context menu complements the primary click with useful commands', () 
     state: { appVersion: '0.27.0', trayContent: 'both', trayMode: true, windowBehavior: 'floating' },
     onRefresh: () => calls.push(['refresh']),
     onOpenView: (value) => calls.push(['view', value]),
+    onOpenDashboard: () => calls.push(['dashboard']),
     onSetTrayContent: (value) => calls.push(['content', value]),
     onSetWindowPresentation: (value) => calls.push(['presentation', value]),
     onOpenSettings: () => calls.push(['settings']),
@@ -525,23 +496,77 @@ test('tray context menu complements the primary click with useful commands', () 
   });
 
   assert.deepEqual(template.map((item) => item.label || item.type), [
-    'Refresh Now', 'Open View', 'separator', 'Tray Display', 'Window Presentation', 'separator', 'Version 0.27.0', 'Settings…', 'Restart without plugins', 'Quit Token Monitor'
+    'Refresh Now', 'Open View', 'Dashboard', 'separator', 'Tray Display', 'Window Presentation', 'separator', 'Version 0.27.0', 'Settings…', 'Restart without plugins', 'Quit Token Monitor'
   ]);
+  assert.equal(template[2].label, 'Dashboard');
   assert.equal(template.some((item) => item.label === 'Show / Hide'), false);
-  assert.equal(template[3].submenu.find((item) => item.label === 'Today Tokens + Cost').checked, true);
-  assert.equal(template[3].submenu.find((item) => item.label === 'Live rate (tok/s)').checked, false);
-  assert.equal(template[4].submenu.find((item) => item.label === 'Tray Popover').checked, true);
+  assert.equal(template[4].submenu.find((item) => item.label === 'Today Tokens + Cost').checked, true);
+  assert.equal(template[4].submenu.find((item) => item.label === 'Live rate (tok/s)').checked, false);
+  assert.equal(template[5].submenu.find((item) => item.label === 'Tray Popover').checked, true);
 
   template[0].click();
   template[1].submenu.find((item) => item.label === 'Projects').click();
-  template[3].submenu.find((item) => item.label === 'App Icon Only').click();
-  template[4].submenu.find((item) => item.label === 'Desktop Pinned').click();
-  assert.equal(template[6].enabled, false);
-  template[7].click();
-  template[9].click();
+  template[2].click();
+  template[4].submenu.find((item) => item.label === 'App Icon Only').click();
+  template[5].submenu.find((item) => item.label === 'Desktop Pinned').click();
+  assert.equal(template[7].enabled, false);
+  template[8].click();
+  template[10].click();
   assert.deepEqual(calls, [
-    ['refresh'], ['view', 'project'], ['content', 'icon'], ['presentation', 'desktop'], ['settings'], ['quit']
+    ['refresh'], ['view', 'project'], ['dashboard'], ['content', 'icon'], ['presentation', 'desktop'], ['settings'], ['quit']
   ]);
+});
+
+test('the tray menu offers the yearly recap below Dashboard while it is in season', () => {
+  const calls = [];
+  const template = buildTrayMenuTemplate({ state: { recapYear: '2026' }, onOpenRecap: () => calls.push('recap') });
+  assert.deepEqual(template.slice(2, 5).map((item) => item.label || item.type), ['Dashboard', '2026 Recap', 'separator']);
+  template[3].click();
+  assert.deepEqual(calls, ['recap']);
+});
+
+test('monthly tray menu presets are selectable radio items with exactly one checked mode', () => {
+  const monthlyItems = [
+    ['tokensMonth', 'Tokens This Month'],
+    ['costMonth', 'Cost This Month'],
+    ['bothMonth', 'Tokens + Cost This Month']
+  ];
+  for (const [selectedMode, selectedLabel] of monthlyItems) {
+    const calls = [];
+    const template = buildTrayMenuTemplate({
+      state: { trayContent: selectedMode },
+      onSetTrayContent: mode => calls.push(mode)
+    });
+    const { submenu } = template.find(item => item.label === 'Tray Display');
+    assert.deepEqual(submenu.filter(item => item.checked).map(item => item.label), [selectedLabel], selectedMode);
+    for (const [mode, label] of monthlyItems) {
+      const item = submenu.find(entry => entry.label === label);
+      assert.ok(item, label);
+      assert.equal(item.type, 'radio', label);
+      assert.equal(item.checked, mode === selectedMode, label);
+      item.click();
+    }
+    assert.deepEqual(calls, monthlyItems.map(([mode]) => mode), selectedMode);
+  }
+});
+
+test('monthly tray menu labels are localized in every supported language', async (t) => {
+  const keys = ['tokensMonth', 'costMonth', 'bothMonth'].map(mode => `trayMenu.content.${mode}`);
+  for (const { value: locale } of LANGUAGE_OPTIONS.filter(option => option.value !== 'auto')) {
+    await t.test(locale, () => {
+      assert.deepEqual(keys.filter(key => !MESSAGES[locale][key]), [], `${locale}: missing monthly labels`);
+      const template = buildTrayMenuTemplate({
+        state: { trayContent: 'tokensMonth' },
+        translate: (key, params) => translate(locale, key, params)
+      });
+      const { submenu } = template.find(item => item.label === translate(locale, 'trayMenu.trayDisplay'));
+      for (const key of keys) {
+        const label = MESSAGES[locale][key];
+        assert.equal(submenu.filter(item => item.label === label).length, 1, `${locale}: ${key}`);
+        if (locale !== 'en') assert.notEqual(label, MESSAGES.en[key], `${locale}: ${key} must not fall back to English`);
+      }
+    });
+  }
 });
 
 test('tray context menu offers edge dock controls only where the dock is supported', () => {
@@ -582,8 +607,8 @@ test('tray context menu exposes refresh progress and current window mode', () =>
 
   assert.equal(template[0].label, 'Refreshing…');
   assert.equal(template[0].enabled, false);
-  assert.equal(template[4].submenu.find((item) => item.label === 'Desktop Pinned').checked, true);
-  assert.equal(template[4].submenu.find((item) => item.label === 'Tray Popover').checked, false);
+  assert.equal(template[5].submenu.find((item) => item.label === 'Desktop Pinned').checked, true);
+  assert.equal(template[5].submenu.find((item) => item.label === 'Tray Popover').checked, false);
 });
 
 test('tray context menu uses the selected locale for every visible level', () => {
@@ -593,18 +618,29 @@ test('tray context menu uses the selected locale for every visible level', () =>
   });
 
   assert.deepEqual(template.map((item) => item.label || item.type), [
-    '立即重新整理', '開啟頁面', 'separator', '托盤顯示', '視窗呈現方式', 'separator', '版本 0.27.0', '設定…', '不載入外掛並重新啟動', '結束 Token Monitor'
+    '立即重新整理', '開啟頁面', '儀表板', 'separator', '托盤顯示', '視窗呈現方式', 'separator', '版本 0.27.0', '設定…', '不載入外掛並重新啟動', '結束 Token Monitor'
   ]);
   assert.equal(template[1].submenu[0].label, '主頁');
-  assert.equal(template[3].submenu[0].label, '今日 Tokens');
-  assert.equal(template[3].submenu.find((item) => item.label === '即時速度（tok/s）').checked, false);
-  assert.deepEqual(template[3].submenu.slice(-3).map((item) => item.label), [
+  assert.equal(template[4].submenu[0].label, '今日 Tokens');
+  assert.equal(template[4].submenu.find((item) => item.label === '即時速度（tok/s）').checked, false);
+  assert.deepEqual(template[4].submenu.slice(-3).map((item) => item.label), [
     '最低剩餘額度條',
     '僅顯示 App 圖示',
     '自訂'
   ]);
-  assert.equal(template[4].submenu[0].label, '托盤彈出視窗');
-  assert.equal(template[4].submenu.at(-1).label, '固定於桌面');
+  assert.equal(template[5].submenu[0].label, '托盤彈出視窗');
+  assert.equal(template[5].submenu.at(-1).label, '固定於桌面');
+});
+
+test('tray Dashboard label is localized in every supported language', () => {
+  for (const { value: locale } of LANGUAGE_OPTIONS.filter((option) => option.value !== 'auto')) {
+    const key = 'dashboard.menuLabel';
+    assert.equal(typeof MESSAGES[locale][key], 'string', `${locale}: missing ${key}`);
+    const template = buildTrayMenuTemplate({
+      translate: (messageKey, params) => translate(locale, messageKey, params)
+    });
+    assert.equal(template[2].label, MESSAGES[locale][key], locale);
+  }
 });
 
 test('tray context menu shows the macOS Quit shortcut on macOS only', () => {
@@ -656,13 +692,13 @@ test('tray context menu switches between enabled Codex accounts', () => {
     onSwitchCodexAccount: (id) => calls.push(id)
   });
 
-  assert.equal(template[2].label, 'Codex · p***r@example.com · Personal');
-  assert.deepEqual(template[2].submenu.map((item) => [item.label, item.checked]), [
+  assert.equal(template[3].label, 'Codex · p***r@example.com · Personal');
+  assert.deepEqual(template[3].submenu.map((item) => [item.label, item.checked]), [
     ['p***r@example.com · Personal', true],
     ['p***r@example.com · Team', false]
   ]);
-  template[2].submenu[0].click();
-  template[2].submenu[1].click();
+  template[3].submenu[0].click();
+  template[3].submenu[1].click();
   assert.deepEqual(calls, ['two']);
 });
 
@@ -678,7 +714,7 @@ test('tray Codex account labels keep unique emails compact and disambiguate dupl
       activeCodexAccountId: 'one'
     }
   });
-  assert.deepEqual(unique[2].submenu.map((item) => item.label), [
+  assert.deepEqual(unique[3].submenu.map((item) => item.label), [
     'one@example.com',
     'two@example.com'
   ]);
@@ -695,7 +731,7 @@ test('tray Codex account labels keep unique emails compact and disambiguate dupl
     },
     translate: (key, params) => translate('zh-TW', key, params)
   });
-  assert.deepEqual(duplicate[2].submenu.map((item) => item.label), [
+  assert.deepEqual(duplicate[3].submenu.map((item) => item.label), [
     'member@example.com · 個人',
     'member@example.com · Team'
   ]);
@@ -721,7 +757,7 @@ test('tray Codex account labels keep unique emails compact and disambiguate dupl
       activeCodexAccountId: 'team-one'
     }
   });
-  assert.deepEqual(duplicateWorkspaceNames[2].submenu.map((item) => item.label), [
+  assert.deepEqual(duplicateWorkspaceNames[3].submenu.map((item) => item.label), [
     'member@example.com · Acme Team · #abcdef1',
     'member@example.com · Acme Team · #abcdef6'
   ]);
@@ -790,7 +826,15 @@ test('Codex tray account selection waits for a post-switch local provider snapsh
   }), { activeAccountId: 'other', pendingAccountId: '' });
 });
 
-test('tray main-process actions surface refresh errors and expand a collapsed bubble before tray mode', () => {
+test('tray keeps one ordinary refresh entry', () => {
+  let refreshed = false;
+  const menu = buildTrayMenuTemplate({ onRefresh: () => { refreshed = true; } });
+  assert.deepEqual(menu.slice(0, 2).map(item => item.label), ['Refresh Now', 'Open View']);
+  menu[0].click();
+  assert.equal(refreshed, true);
+});
+
+test('tray main-process actions surface refresh errors', () => {
   const source = fs.readFileSync(path.join(__dirname, '../../src/electron/main.js'), 'utf8');
   const refreshAction = source.slice(
     source.indexOf('async function refreshFromTray'),
@@ -803,18 +847,20 @@ test('tray main-process actions surface refresh errors and expand a collapsed bu
   assert.match(refreshAction, /catch \(error\)[\s\S]*?showTrayRefreshError\(error\?\.message \|\| error\)/);
   assert.match(refreshAction, /return runTrayMenuAction\(\{[\s\S]*?trayRefreshInFlight = value;[\s\S]*?refreshContextMenu: refreshTrayContextMenu/);
   assert.match(codexSwitchAction, /return runTrayMenuAction\(\{[\s\S]*?trayCodexSwitchInFlight = value;[\s\S]*?refreshContextMenu: refreshTrayContextMenu/);
-  assert.match(source, /if \(value === 'tray'\)[\s\S]*?saveSettings\(\);\s*syncFloatingBubbleAvailability\(\);\s*enterTrayMode\(\);/);
 });
 
-test('usage tray icon picks the top token client for day and total token modes', () => {
+test('usage tray icon picks the top token client for day, month and total token modes', () => {
   assert.equal(pickUsageTrayIconId(stats, 'tokens', ['claude', 'codex']), 'codex');
   assert.equal(pickUsageTrayIconId(stats, 'both', ['claude', 'codex']), 'codex');
+  assert.equal(pickUsageTrayIconId(stats, 'tokensMonth', ['claude', 'codex']), 'codex');
+  assert.equal(pickUsageTrayIconId(stats, 'bothMonth', ['claude', 'codex']), 'codex');
   assert.equal(pickUsageTrayIconId(stats, 'tokensAll', ['claude', 'codex']), 'claude');
   assert.equal(pickUsageTrayIconId(stats, 'bothAll', ['claude', 'codex']), 'claude');
 });
 
-test('usage tray icon picks the top cost client for day and total cost modes', () => {
+test('usage tray icon picks the top cost client for day, month and total cost modes', () => {
   assert.equal(pickUsageTrayIconId(stats, 'cost', ['claude', 'codex']), 'claude');
+  assert.equal(pickUsageTrayIconId(stats, 'costMonth', ['claude', 'codex']), 'claude');
   assert.equal(pickUsageTrayIconId(stats, 'costAll', ['claude', 'codex']), 'codex');
 });
 
@@ -1366,9 +1412,16 @@ test('tray session quota text keeps lowest-remaining account selection when show
 });
 
 test('tray cost text uses the selected display currency', () => {
-  assert.equal(formatTrayText({ periods: { today: { costUsd: 1, totalTokens: 12_000 } } }, 'cost'), '$1.0000');
+  assert.equal(formatTrayText({ periods: { today: { costUsd: 1, totalTokens: 12_000 } } }, 'cost'), '$1.00');
   assert.equal(formatTrayText({ periods: { today: { costUsd: 1, totalTokens: 12_000 } } }, 'cost', 'TWD'), 'NT$31.50');
   assert.equal(formatTrayText({ periods: { today: { costUsd: 1, totalTokens: 12_000 } } }, 'both', 'HKD'), '12.0K · HK$7.80');
+});
+
+test('tray month modes use monthly token and cost totals', () => {
+  const monthlyStats = { periods: { month: { costUsd: 12, totalTokens: 345_000 } } };
+  assert.equal(formatTrayText(monthlyStats, 'tokensMonth'), '345.0K');
+  assert.equal(formatTrayText(monthlyStats, 'costMonth'), '$12.00');
+  assert.equal(formatTrayText(monthlyStats, 'bothMonth', 'HKD'), '345.0K · HK$93.60');
 });
 
 test('tray token text follows the shared localized unit setting', () => {
@@ -1404,7 +1457,7 @@ test('every tray helper main.js destructures is actually exported', () => {
   // without widening that re-export leaves main.js holding undefined, and no
   // test drives updateTrayDisplay(), so the suite stays green while the real
   // tray throws on every refresh.
-  const trayModule = require('../../src/electron/tray');
+  const trayModule = require('../helpers/trayWithElectronStub');
   const mainSource = fs.readFileSync(
     path.join(__dirname, '..', '..', 'src', 'electron', 'main.js'),
     'utf8'

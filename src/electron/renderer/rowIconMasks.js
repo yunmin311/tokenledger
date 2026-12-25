@@ -32,8 +32,14 @@
     // mark as a solid currentColor square. Ids and file stems stay unquoted:
     // they are [a-z0-9-] (vendorPresentation.test.js).
     return Object.entries(vendorPresentation.ROW_ICON_MASKS).map(([id, file]) => {
-      const url = `${iconBaseUrl}${file}.svg`.replace(/["\\]/g, '\\$&');
-      return `.row-icon-${id} { -webkit-mask-image: url("${url}"); mask-image: url("${url}"); }`;
+      const rule = (selector, stem) => {
+        const url = `${iconBaseUrl}${stem}.svg`.replace(/["\\]/g, '\\$&');
+        return `${selector} { -webkit-mask-image: url("${url}"); mask-image: url("${url}"); }`;
+      };
+      const client = vendorPresentation.CLIENT_PRESENTATION[id];
+      if (!client) return rule(`.row-icon-${id}`, file);
+      // The client has its own artwork; model rows keep the vendor's mark.
+      return `${rule(`.row-icon-${id}`, client.icon)}\n${rule(`.row-icon-${id}.model-icon`, file)}`;
     }).join('\n');
   }
 

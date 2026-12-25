@@ -103,12 +103,22 @@ test('Zed reads the official incident updatedAt field', () => {
 
 test('MiniMax exposes independent China and international status and fetch preferences', async () => {
   const fetched = [];
+  // The international page is Flashcat-hosted, so its status comes from the
+  // Atom feed (an active outage entry), while the China page still answers
+  // the Statuspage summary.
+  const intlFeed = '<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">\n'
+    + '  <entry>\n    <title>MiniMax International API outage</title>\n'
+    + '    <updated>2026-12-04T10:00:00+08:00</updated>\n'
+    + '    <summary type="html">&lt;p&gt;&lt;strong&gt;Status:&lt;/strong&gt; monitoring&lt;/p&gt;'
+    + '&lt;p&gt;&lt;strong&gt;Affected components:&lt;/strong&gt; API&lt;/p&gt;</summary>\n  </entry>\n</feed>';
   const client = createServiceStatusClient({
     fetchImpl: async (url) => {
       fetched.push(url);
-      return { ok: true, json: async () => ({
-        status: { indicator: url === 'https://status.minimax.io/api/v2/summary.json' ? 'major' : 'none' }
-      }) };
+      return {
+        ok: true,
+        json: async () => ({ status: { indicator: 'none' } }),
+        text: async () => intlFeed
+      };
     }
   });
   const result = await client.getServiceStatus({ providerIds: ['minimax', 'minimax-intl'] });
@@ -116,11 +126,11 @@ test('MiniMax exposes independent China and international status and fetch prefe
     { id: 'minimax', status: 'ok' }, { id: 'minimax-intl', status: 'outage' }
   ]);
   assert.deepEqual(fetched, [
-    'https://status.minimaxi.com/api/v2/summary.json', 'https://status.minimax.io/api/v2/summary.json'
+    'https://status.minimaxi.com/api/v2/summary.json', 'https://status.minimax.io/feed.atom'
   ]);
   fetched.length = 0;
   await client.getServiceStatus({ providerIds: ['minimax-intl'] });
-  assert.deepEqual(fetched, ['https://status.minimax.io/api/v2/summary.json']);
+  assert.deepEqual(fetched, ['https://status.minimax.io/feed.atom']);
 });
 
 test('status settings and pre-fetch rows match the main provider labels and links', () => {
@@ -220,7 +230,7 @@ test('revealed status providers render immediately without bypassing manual refr
 
 test('unhiding checks status immediately and follows an in-flight request with the new selection', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../../src/electron/renderer/app.js'), 'utf8');
-  const names = ['refreshServiceStatus', 'onServiceProviderVisibilityToggle', 'showAllServiceProviders'];
+  const names = ['refreshServiceStatus', 'onServiceProviderVisibilityToggle'];
   const functions = names.map((name) => {
     const start = source.indexOf(`async function ${name}(`);
     return source.slice(start, source.indexOf('\n}\n', start) + 3);
@@ -262,15 +272,6 @@ test('unhiding checks status immediately and follows an in-flight request with t
   await inFlight;
   assert.equal(state.serviceStatusBusy, false);
   assert.equal(state.serviceStatus.providers[1].status, 'ok');
-  await vm.runInContext('showAllServiceProviders()', context);
-  assert.equal(calls.length, 3, 'show all with nothing hidden does not fetch');
-  await vm.runInContext('onServiceProviderVisibilityToggle("minimax-intl")', context);
-  const showAll = vm.runInContext('showAllServiceProviders()', context);
-  await new Promise(setImmediate);
-  assert.equal(calls.length, 4);
-  assert.equal(calls[3].force, true);
-  pending.shift()();
-  await showAll;
 });
 
 test('a failed status request only marks providers included in that request', async () => {

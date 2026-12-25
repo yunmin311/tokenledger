@@ -52,13 +52,14 @@ const supportedToolIds = (text, file) => text
   });
 
 const supportedToolOrder = [
-  'Claude Code',
+  'Claude',
   'Codex',
   'OpenCode',
   'Hermes Agent',
   'OpenClaw',
   'Cursor IDE / Cursor CLI / Grok Bot',
   'Antigravity',
+  'Gemini CLI',
   'Cline',
   'Amp',
   'Factory Droid',
@@ -90,6 +91,14 @@ const supportedToolOrder = [
   'Devin CLI / Devin Desktop',
   'fx',
   'MiniMax / MiniMax Code',
+  'Mistral Vibe',
+  'Prime Agent',
+  'Jcode',
+  'Junie',
+  'OpenCodeReview',
+  'Raven',
+  'Augment Code',
+  'Gemini',
   'TypeSafe',
   'OpenRouter',
   'Volcengine',
@@ -99,6 +108,7 @@ const supportedToolOrder = [
   'StepFun',
   'Notion AI',
   'Manus',
+  'Hark',
   'OpenDesign',
   'Third-party APIs'
 ];
@@ -111,6 +121,7 @@ const supportedToolIdOrder = [
   'openclaw',
   'cursor',
   'antigravity',
+  'gemini-cli',
   'cline',
   'amp',
   'droid',
@@ -142,6 +153,14 @@ const supportedToolIdOrder = [
   'devin',
   'fx',
   'minimax',
+  'mistral',
+  'prime-agent',
+  'jcode',
+  'junie',
+  'opencodereview',
+  'raven',
+  'augment',
+  'gemini',
   'typesafe',
   'openrouter',
   'volcengine',
@@ -151,6 +170,7 @@ const supportedToolIdOrder = [
   'stepfun',
   'notion',
   'manus',
+  'hark',
   'opendesign',
   'thirdparty'
 ];
@@ -265,6 +285,7 @@ test('localized READMEs disclose the LM Studio server-log tracking boundary', ()
 // its artwork), and GLM/GLM Team share one row, so the two are bridged here.
 const README_ICON_TO_LIMIT_PROVIDERS = {
   droid: ['factory'],
+  'hermes-agent': ['hermes'],
   xai: ['grok'],
   zcode: ['zai', 'zaiteam']
 };
@@ -371,7 +392,7 @@ test('translated guides link every locale from their language switcher', () => {
 test('WSL SQLite guides state and verify the Node.js prerequisite', () => {
   for (const file of ['docs/wsl-sqlite-setup.md', 'docs/wsl-sqlite-setup.zh-CN.md', 'docs/wsl-sqlite-setup.zh-TW.md']) {
     const guide = read(file);
-    assert.match(guide, /Node\.js 22\.15\.0/, file);
+    assert.match(guide, /Node\.js 22\.22\.0/, file);
     assert.match(guide, /node --version\nnpm --version\n/, file);
   }
 });
