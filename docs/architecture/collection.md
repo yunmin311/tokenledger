@@ -52,6 +52,8 @@ Windows and WSL have separate user homes and should track disjoint sources. WSL 
 
 Full scans and scheduled or manual Today refreshes rescan enabled WSL sources. Anchored watch ticks reuse `wslAnchor` so native deltas stay exact. Host watches do not extend into WSL. Merge WSL usage before deriving client status.
 
+TokenLedger fork: the Electron widget opts into a background WSL lane (`wslBackgroundRefresh`). The single-flight tick merges only the last published snapshot; a killable child process (`wslScanWorker.js`) owns the 9P walk with its own `TOKSCALE_CONFIG_DIR` (`tokscale-wsl`) so `\\wsl$` paths never poison the host source-message-cache, and every window gets a 300s timeout floor. A timed-out window keeps the previous complete period (today is dropped across local midnight); the snapshot is day-scoped independently of the host anchor.
+
 ## Subprocess lifecycle
 
 `SIGTERM` requests termination; it does not establish exit. Aborts, timeouts and pipe failures hold the replacement barrier until `close`, escalating to `SIGKILL` when needed. A bounded final grace reports `subprocess-termination-unconfirmed` instead of deadlocking; generation fences still reject late output.

@@ -1,8 +1,8 @@
 # 这个 fork 与上游的差别
 
-本仓库是 [`Javis603/token-monitor`](https://github.com/Javis603/token-monitor) 的个人分支，跟随上游发布（当前基线 **v0.86.0**）。上游负责 token 统计、Hub、插件体系、多机器同步；本 fork 只在一件事上做了加法：**在 token 之外，把「积分」也变成一等数据**，并让只有积分、没有 token 的厂商（Trae CN）在主界面上占一行真实的位置。
+本仓库是 [`Javis603/token-monitor`](https://github.com/Javis603/token-monitor) 的个人分支，跟随上游发布（当前基线 **v0.114.0**，2026-12-25 从 v0.87.0 追平）。上游负责 token 统计、Hub、插件体系、多机器同步；本 fork 只在一件事上做了加法：**在 token 之外，把「积分」也变成一等数据**，并让只有积分、没有 token 的厂商（Trae CN）在主界面上占一行真实的位置。
 
-改动尽量收敛在新增文件 + 少量挂钩点，每次同步只解 `hubBuildRegistry.json` 这类生成物冲突。
+改动尽量收敛在新增文件 + 少量挂钩点；同步由脚本定时执行（见 [`upstream-sync.md`](upstream-sync.md)）。v0.114.0 大版本追平时因为上游重做了 Home/Edge Dock 与架构文档，解过 33 处冲突；之后的小版本同步预期只触及少量挂钩与生成物。
 
 ---
 
@@ -58,7 +58,7 @@ Trae 只发布一个累计数 `usage_summary.consumed_amount`：没有模型拆�
 
 ## 六、同步与维护
 
-见 [`upstream-sync.md`](upstream-sync.md)：合并节奏、三个必须绕开的坑（`ELECTRON_RUN_AS_NODE`、`npm ci` 后的两个二进制、git 走代理 502）。
+见 [`upstream-sync.md`](upstream-sync.md)：每天 04:00 的自动同步（Windows 计划任务 `TokenLedger Upstream Sync`）、失败回滚、门禁、日志/状态位置，以及三个必须绕开的坑（`ELECTRON_RUN_AS_NODE`、`npm ci` 后的两个二进制、git 走代理 502）。
 
 未完成/待观察：
 
