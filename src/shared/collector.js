@@ -3027,11 +3027,17 @@ function startCollector(options) {
     const sourcesChanged = tickSourceRevision !== sourceRevision;
     if (pricingChanged || sourcesChanged || timezoneChanged) {
       deferredAnchorWrite = null;
-      anchor = null;
-      cachedAntigravityToday = undefined;
-      wslAnchor = null;
-      wslStatusAnchor = null;
-      wslAnchorDateKey = null;
+      // A price catalog refresh changes what tokens cost, not which tokens were
+      // counted. Keep the token baseline and the background WSL snapshot so the
+      // repricing full scan can run without blanking the panel; source or
+      // timezone changes still invalidate the anchor outright.
+      if (sourcesChanged || timezoneChanged) {
+        anchor = null;
+        cachedAntigravityToday = undefined;
+        wslAnchor = null;
+        wslStatusAnchor = null;
+        wslAnchorDateKey = null;
+      }
       liveDailyHistoryDays = {};
       lastFullScanAt = 0;
       lastHistoryAt = 0;
@@ -3046,7 +3052,7 @@ function startCollector(options) {
     if (localDayRolledOver && historyEnabled) rolloverHistoryPending = true;
     const requestedTargetClients = [...new Set(normalizeClientsCsv(tickOptions.targetClients).split(',').filter(Boolean))];
     const targetAnchorReady = canTargetTodayPartitions(anchor, requestedTargetClients);
-    const targeted = tickOptions.todayOnly && anchor?.dateKey === todayKey && targetAnchorReady;
+    const targeted = tickOptions.todayOnly && anchor?.dateKey === todayKey && targetAnchorReady && !pricingChanged;
     const coversStartupSync = !targeted || requestedTargetClients.length === 0 || requestedTargetClients.includes('antigravity');
     // Only startup imports can make the initial historical snapshot stale.
     // Promote the covering tick before selecting ranges, including when a
@@ -3079,7 +3085,7 @@ function startCollector(options) {
       lastHistoryAttemptAt = tickStartedAt;
     }
     let historyScanSucceeded = !includeHistory;
-    let anchored = Boolean(tickOptions.todayOnly && anchor && anchor.dateKey === todayKey);
+    let anchored = Boolean(tickOptions.todayOnly && anchor && anchor.dateKey === todayKey && !pricingChanged);
     // Smart intervals inspect the same pending clients that manual and queued
     // scans consume. Claim only this pass's scope before the first await, so
     // writes during collection, even to the same client, remain pending.
