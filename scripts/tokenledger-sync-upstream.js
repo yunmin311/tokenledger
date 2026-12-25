@@ -2,8 +2,9 @@
 'use strict';
 
 // TokenLedger fork maintenance: merge upstream/main into main while preserving
-// the fork's changes, verify with the project gates, push the origin backup and
-// restart the running widget. Scheduled daily by Windows Task Scheduler.
+// the fork's changes, verify with the project gates and restart the running
+// widget. Local-only: it never pushes to origin or upstream. Scheduled daily by
+// Windows Task Scheduler.
 //
 // States are written to %APPDATA%/TokenLedger/upstream-sync/status.json and all
 // steps are appended to sync.log there. Conflicts outside generated files and
@@ -202,18 +203,6 @@ async function fetchUpstream() {
     if (last.status === 0) return { ok: true };
     log(`fetch failed: ${outputTail(last, 3)}`);
     if (attempt < 3) await sleep(5000 * attempt);
-  }
-  return { ok: false, message: outputTail(last, 8) };
-}
-
-async function pushOrigin() {
-  let last = null;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    log(`pushing main to origin (attempt ${attempt}/3)`);
-    last = git(['push', 'origin', 'main'], { timeoutMs: 10 * 60 * 1000 });
-    if (last.status === 0) return { ok: true };
-    log(`push failed: ${outputTail(last, 4)}`);
-    if (attempt < 3) await sleep(4000 * attempt);
   }
   return { ok: false, message: outputTail(last, 8) };
 }
@@ -423,28 +412,14 @@ async function main() {
       writeStatus({ state: 'fetch-failed', message: fetched.message });
       return 5;
     }
-    const pendingPush = readStatus().pendingPush === true;
     behind = Number(gitText(['rev-list', '--count', 'main..upstream/main'])) || 0;
     upstreamVersion = readPackageVersion('upstream/main');
     if (behind === 0) {
-      if (pendingPush && !checkOnly) {
-        const push = await pushOrigin();
-        if (push.ok) {
-          log('pending push to origin succeeded');
-          writeStatus({
-            state: 'up-to-date', upstreamVersion, behind: 0,
-            pendingPush: false, pushed: true, pushError: null, message: '', files: [], detail: null
-          });
-        } else {
-          log('pending push to origin failed again');
-          writeStatus({
-            state: 'up-to-date', upstreamVersion, behind: 0,
-            pendingPush: true, pushError: push.message
-          });
-        }
-      } else {
-        writeStatus({ state: 'up-to-date', upstreamVersion, behind: 0, message: '', files: [], detail: null });
-      }
+      writeStatus({
+        state: 'up-to-date', upstreamVersion, behind: 0,
+        message: 'local-only sync; origin is not pushed automatically',
+        files: [], detail: null
+      });
       log(`already up to date with upstream/main (v${upstreamVersion})`);
       return 0;
     }
@@ -563,30 +538,26 @@ async function main() {
         fs.rmSync(nodeModulesBackup, { recursive: true, force: true });
         nodeModulesBackup = null;
       }
-      const push = await pushOrigin();
-      const pushed = push.ok;
       let restarted = false;
       if (wasRunning) {
         restarted = await launchWidget();
         log(restarted ? 'restarted TokenLedger' : 'warning: failed to relaunch TokenLedger');
       }
-      const state = pushed && (!wasRunning || restarted) ? 'updated' : 'updated-with-warnings';
+      const state = !wasRunning || restarted ? 'updated-local' : 'updated-local-with-warnings';
       writeStatus({
         state,
         upstreamVersion,
         behind,
         commit: gitText(['rev-parse', 'HEAD']),
         previousCommit: preSha,
-        pushed,
-        pushError: pushed ? null : push.message,
-        pendingPush: !pushed,
+        pushed: false,
         restarted,
         wasRunning,
-        message: '',
+        message: 'local-only sync; origin is not pushed automatically',
         files: [],
         detail: null
       });
-      log(`sync complete: upstream v${upstreamVersion} merged (${behind} commits), pushed=${pushed}, restarted=${restarted}`);
+      log(`sync complete (local only, not pushed): upstream v${upstreamVersion} merged (${behind} commits), restarted=${restarted}`);
       return 0;
     } catch (error) {
       log(`sync failed: ${error.message}`);

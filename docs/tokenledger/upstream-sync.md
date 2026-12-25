@@ -9,14 +9,14 @@
 - **触发后做什么**：
   1. 要求当前在 `main` 且工作区干净，否则拒绝并写状态。
   2. `git fetch upstream`（自动剥离 WorkBuddy 的代理变量，失败重试 3 次）。
-  3. 无新提交 → 写 `state: up-to-date` 退出；若上次推送 origin 失败会自动补推。
+  3. 无新提交 → 写 `state: up-to-date` 退出，不动本地也不碰远端。
   4. 有新提交 → 先停掉正在运行的 TokenLedger，建本地备份分支 `backup/pre-sync-<时间>`，再 `git merge upstream/main`。
      - 只有生成物冲突（`src/shared/hubBuildRegistry.json`、`worker/src/shared/**`）会自动取上游版本并在随后重新生成；
      - 其他任何冲突 → `git merge --abort`，写 `state: conflicts` 并附文件清单，重启旧窗口，等你或 AI 手工解决。
   5. 重新生成 `update-hub-build.js` + `sync-worker-shared.js` 产物，有改动就自动提交。
   6. 依赖有变化（`package.json` / `package-lock.json`）→ 旧 `node_modules` 先改名备份，再 `npm ci`（带 Electron npmmirror 镜像），补 Electron 二进制与 pinned tokscale（`ensure-vendored-tokscale.js` 失败时用 `gh release download` 兜底）。
   7. 门禁：`eslint .`、`npm run typecheck`、`tests/shared`、`tests/electron`、`tests/hub`（按目录跑避免全量并发停摆；某个目录首次失败会重跑一次排除偶发抖动）。
-  8. 全绿 → `git push origin main`（只推你的备份仓库，**永不推 upstream**；`upstream` 的 push URL 已设为 `DISABLED`）；更新前窗口在运行的话，通过桌面快捷方式自动重启。
+  8. 全绿 → **只在本地提交**（`state: updated-local`），**不自动 push 任何远端**；更新前窗口在运行的话，通过桌面快捷方式自动重启。需要备份到 origin 时，人工确认本地稳定后再手动 `git push origin main`。
   9. 任一步失败 → `git reset --hard <pre-sha>` 回滚、恢复旧 `node_modules`、重启旧窗口，写 `state: failed` 及输出尾部。
 - **状态与日志**：`%APPDATA%\TokenLedger\upstream-sync\status.json` 与 `sync.log`（超过 1 MB 自动裁剪）。
 - **手动操作**：
@@ -53,7 +53,8 @@ npm run typecheck                        # 门禁
 node --test "tests/shared/**/*.test.js"  # 按目录验收（全量并发在本机会停摆）
 node --test "tests/electron/**/*.test.js"
 node --test "tests/hub/**/*.test.js"
-git push origin main                     # 只推 origin；upstream 已禁用 push
+# 先本地验证稳定，确认后再手动推送备份；upstream 已禁用 push
+git push origin main
 ```
 
 **三个必须记住的坑**（脚本已自动处理，但手工操作时仍会遇到）：
@@ -67,7 +68,7 @@ git push origin main                     # 只推 origin；upstream 已禁用 pu
 **手工解决冲突后的提醒**：
 
 - 先 `git status` 确认没有残余冲突标记；
-- 跑完 `update-hub-build` + `lint` + `typecheck` + 三个测试目录再提交推送；
+- 跑完 `update-hub-build` + `lint` + `typecheck` + 三个测试目录再提交；远端推送必须等本地确认无误后再单独做；
 - 重启 TokenLedger 让新版本生效；`settings.json` 的修改必须先停 widget，否则会被运行中的进程回写覆盖。
 
 ## 四、本机推荐配置
