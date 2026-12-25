@@ -368,6 +368,15 @@ async function main() {
   let upstreamVersion;
   let behind;
   try {
+    // A crashed previous run can leave the node_modules backup behind. The
+    // lock is ours now, so restore the known-good tree before checking state.
+    const staleBackup = path.join(REPO_ROOT, 'node_modules.sync-backup');
+    if (fs.existsSync(staleBackup)) {
+      const nm = path.join(REPO_ROOT, 'node_modules');
+      log('restoring node_modules from an interrupted sync backup');
+      if (fs.existsSync(nm)) fs.rmSync(nm, { recursive: true, force: true });
+      fs.renameSync(staleBackup, nm);
+    }
     const branch = gitText(['rev-parse', '--abbrev-ref', 'HEAD']);
     if (branch !== 'main') {
       const message = `expected branch main, got ${branch || 'detached HEAD'}`;
