@@ -175,7 +175,7 @@ function keepsWslFallbackPeriod(period, fallbackDayKey = '', currentDayKey = '')
 }
 
 async function collectWslUsage(options = {}, deps = {}) {
-  const { clients, trackedClients = clients, allTimeSince, commandTimeoutMs, allTimeTimeoutMs = commandTimeoutMs, runTokscale, logger, decoratePeriods, fallbackBundle = null, fallbackDayKey = '', currentDayKey = '' } = options;
+  const { clients, trackedClients = clients, allTimeSince, commandTimeoutMs, allTimeTimeoutMs = commandTimeoutMs, minWindowTimeoutMs = 0, runTokscale, logger, decoratePeriods, fallbackBundle = null, fallbackDayKey = '', currentDayKey = '' } = options;
   const existsSync = deps.existsSync || fs.existsSync;
   const readdirSync = deps.readdirSync || fs.readdirSync;
   const bundle = emptyWslBundle();
@@ -223,7 +223,9 @@ async function collectWslUsage(options = {}, deps = {}) {
         const json = await runTokscale({
           clients: clientsCsv,
           flags: [...flags, '--home', home],
-          commandTimeoutMs: timeoutMs,
+          // A large 9P home can take minutes per window; production callers
+          // request a floor so a slow-but-progressing scan is not discarded.
+          commandTimeoutMs: Math.max(Number(timeoutMs) || 0, Number(minWindowTimeoutMs) || 0),
           signal: options.signal
         });
         throwIfAborted(options.signal, 'WSL usage scan aborted');

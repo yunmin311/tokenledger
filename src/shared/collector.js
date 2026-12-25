@@ -1746,6 +1746,7 @@ async function collectUsageOnce(options) {
         allTimeSince,
         commandTimeoutMs,
         allTimeTimeoutMs,
+        minWindowTimeoutMs: WSL_WINDOW_TIMEOUT_FLOOR_MS,
         fallbackBundle: options.previousWslBundle || null,
         fallbackDayKey: options.wslAnchorDateKey || '',
         currentDayKey: localTodayKey(collectedAt),
@@ -1765,6 +1766,7 @@ async function collectUsageOnce(options) {
         allTimeSince,
         commandTimeoutMs,
         allTimeTimeoutMs,
+        minWindowTimeoutMs: WSL_WINDOW_TIMEOUT_FLOOR_MS,
         fallbackBundle: options.previousWslBundle || null,
         fallbackDayKey: options.wslAnchorDateKey || '',
         currentDayKey: localTodayKey(collectedAt),
@@ -2445,6 +2447,11 @@ const WSL_BACKGROUND_INTERVAL_MS = 15 * 60 * 1000;
 // 300s WSL window timeouts plus metadata decoration.
 const WSL_SCAN_WORKER_PATH = require.resolve('./wslScanWorker');
 const WSL_SCAN_TIMEOUT_MS = 18 * 60 * 1000;
+// A WSL --home scan re-parses every rollout file over 9P; on a large Codex /
+// OpenCode history even the --today and --month windows take minutes. Floor
+// every WSL window timeout so a slow-but-progressing scan can finish instead of
+// leaving the WSL contribution empty.
+const WSL_WINDOW_TIMEOUT_FLOOR_MS = 300 * 1000;
 const SESSION_IDENTITY_VERSION = 3;
 
 // Ceiling on how long an unbroken run of watch events may keep deferring the
@@ -4154,6 +4161,8 @@ function startCollector(options) {
         trackedClients: normalizedClients,
         allTimeSince,
         commandTimeoutMs,
+        allTimeTimeoutMs: allTimeScanTimeoutMs(options),
+        minWindowTimeoutMs: WSL_WINDOW_TIMEOUT_FLOOR_MS,
         fallbackBundle: wslAnchor,
         fallbackDayKey: wslAnchorDateKey || '',
         currentDayKey: dayKey,
