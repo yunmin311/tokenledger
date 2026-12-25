@@ -367,6 +367,28 @@ async function main() {
   let wasRunning;
   let upstreamVersion;
   let behind;
+  // The gate test suite runs while the widget is stopped; a few collector
+  // tests can touch the default shared data dir. Keep the real anchor intact.
+  const anchorFile = process.env.APPDATA
+    ? path.join(process.env.APPDATA, 'Token Monitor', 'collector-anchor.json')
+    : null;
+  let anchorBytes = null;
+  const snapshotAnchor = () => {
+    if (!anchorFile) return;
+    try {
+      if (fs.existsSync(anchorFile)) anchorBytes = fs.readFileSync(anchorFile);
+    } catch (_) { /* best effort */ }
+  };
+  const restoreAnchorSnapshot = () => {
+    if (!anchorFile || !anchorBytes) return;
+    try {
+      const current = fs.existsSync(anchorFile) ? fs.readFileSync(anchorFile) : null;
+      if (!current || !current.equals(anchorBytes)) {
+        fs.writeFileSync(anchorFile, anchorBytes);
+        log('restored collector-anchor.json after gate tests');
+      }
+    } catch (_) { /* best effort */ }
+  };
   try {
     // A crashed previous run can leave the node_modules backup behind. The
     // lock is ours now, so restore the known-good tree before checking state.
@@ -521,6 +543,7 @@ async function main() {
         '--project', 'tsconfig.json'
       ], { timeoutMs: 10 * 60 * 1000 });
       if (typecheck.status !== 0) throw gateFailure('typecheck failed', typecheck);
+      snapshotAnchor();
       for (const dir of ['tests/shared', 'tests/electron', 'tests/hub']) {
         log(`running ${dir} tests`);
         const pattern = `${dir}/**/*.test.js`;
@@ -529,8 +552,12 @@ async function main() {
           log(`${dir} tests failed; retrying once to rule out a timing flake`);
           tests = run(process.execPath, ['--test', pattern], { timeoutMs: 30 * 60 * 1000 });
         }
-        if (tests.status !== 0) throw gateFailure(`${dir} tests failed`, tests);
+        if (tests.status !== 0) {
+          restoreAnchorSnapshot();
+          throw gateFailure(`${dir} tests failed`, tests);
+        }
       }
+      restoreAnchorSnapshot();
       log('all gates passed');
       if (nodeModulesBackup) {
         fs.rmSync(nodeModulesBackup, { recursive: true, force: true });
@@ -564,6 +591,7 @@ async function main() {
     } catch (error) {
       log(`sync failed: ${error.message}`);
       if (error.detail) log(`failure detail:\n${error.detail}`);
+      restoreAnchorSnapshot();
       try {
         if (gitText(['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) git(['merge', '--abort']);
         git(['reset', '--hard', preSha]);
