@@ -269,9 +269,20 @@ function entriesForWindow(rows, { from, to, projectIdentity }) {
   }));
 }
 
-function antigravityEntries({ flags, clients, now = Date.now(), home, projectIdentity } = {}) {
+function sessionIdSet(value) {
+  if (!value) return null;
+  if (value instanceof Set) return value.size > 0 ? value : null;
+  if (Array.isArray(value) || typeof value[Symbol.iterator] === 'function') {
+    const set = new Set([...value].filter((id) => typeof id === 'string' && id));
+    return set.size > 0 ? set : null;
+  }
+  return null;
+}
+
+function antigravityEntries({ flags, clients, now = Date.now(), home, projectIdentity, excludeSessionIds } = {}) {
   if (!requestsClient(clients)) return [];
-  const rows = cachedRows(home).filter((row) => row.at <= now);
+  const excluded = sessionIdSet(excludeSessionIds);
+  const rows = cachedRows(home).filter((row) => row.at <= now && !(excluded && row.sessionId && excluded.has(row.sessionId)));
   if (rows.length === 0) return [];
   return entriesForWindow(rows, { ...windowStart(flags, now), projectIdentity });
 }

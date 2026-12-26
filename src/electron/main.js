@@ -88,6 +88,37 @@ const electronClaudeWebFetch = createClaudeWebFetch(net, claudeWebEnvironmentFet
 const electronWorkbuddyLocalAuth = createWorkbuddyLocalAuth({
   fetch: electronLimitsFetch()
 });
+const { createTraeAgentUsageBridge } = require('./traeAgentUsage');
+let traeAgentUsageBridge = null;
+let traeAgentRefreshTimer = null;
+let traeAgentDirtyFull = false;
+let lastTraeAgentFullTickAt = 0;
+let lastTraeAgentRefreshAt = 0;
+
+function scheduleTraeAgentStatsRefresh(info = {}) {
+  if (info.backfillResult || info.pastChanged) traeAgentDirtyFull = true;
+  if (traeAgentRefreshTimer) return;
+  const nowMs = Date.now();
+  let delay;
+  if (traeAgentDirtyFull) {
+    const sinceFull = lastTraeAgentFullTickAt ? nowMs - lastTraeAgentFullTickAt : Infinity;
+    delay = sinceFull >= 60_000 ? (info.backfillResult ? 800 : 3000) : Math.max(1000, 60_000 - sinceFull);
+  } else {
+    delay = Math.max(1000, 12_000 - (nowMs - lastTraeAgentRefreshAt));
+  }
+  traeAgentRefreshTimer = setTimeout(() => {
+    traeAgentRefreshTimer = null;
+    const runFull = traeAgentDirtyFull;
+    traeAgentDirtyFull = false;
+    if (typeof deviceRuntimeHandle?.tick !== 'function' || typeof ownsUsageRuntime !== 'function' || !ownsUsageRuntime()) return;
+    lastTraeAgentRefreshAt = Date.now();
+    if (runFull) lastTraeAgentFullTickAt = lastTraeAgentRefreshAt;
+    const tickOptions = runFull ? { forceHistory: true } : { todayOnly: true, refreshTodayHistory: true };
+    Promise.resolve(deviceRuntimeHandle.tick('trae-agent', tickOptions))
+      .catch((error) => console.log(`[trae-agent-usage] stats refresh failed: ${error.message}`));
+  }, delay);
+  traeAgentRefreshTimer.unref?.();
+}
 // Provider HTTP requests, native transports and quota subprocesses resolve
 // their routes from the desktop settings. Local Antigravity RPC is loopback.
 // Dev-only stats tracing. Off unless TL_DIAG=1, and never in a packaged build:
@@ -623,6 +654,7 @@ function electronUsageConfig(errorPrefix, { synced = false } = {}) {
   return usageConfigFromSettings(settings, {
     nativeRangesEnabled: true,
     dailySessionSyncEnabled: synced && settings?.hubMode !== 'icloud',
+    traeTokenBridgeEnabled: true,
     agentVersion: appVersion(),
     agentRuntime: 'electron-widget',
     deferAntigravityStartupSync: true,
@@ -9186,6 +9218,16 @@ app.on('second-instance', () => {
   // createWindow assigns mainWindow. Wait for that construction to return.
   setImmediate(focusExistingWindow);
 });
+// TraeCode's per-turn token stream lives in a transient hub cache. Capture it
+// while the app is open and project it into tokscale's Trae cache.
+app.whenReady().then(() => {
+  if (traeAgentUsageBridge) return;
+  traeAgentUsageBridge = createTraeAgentUsageBridge({
+    logger: (message) => console.log(message),
+    onUpdate: scheduleTraeAgentStatsRefresh
+  });
+  traeAgentUsageBridge.start();
+});
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin' && !mainWindowHibernated) app.quit();
 });
@@ -9229,6 +9271,11 @@ app.on('before-quit', () => {
   stopTaskbarZOrderKeeper();
   unregisterWindowToggleShortcut();
   dockSessionExpiry.cancel();
+  if (traeAgentRefreshTimer) {
+    clearTimeout(traeAgentRefreshTimer);
+    traeAgentRefreshTimer = null;
+  }
+  traeAgentUsageBridge?.stop();
   edgeDockController?.stop();
   notchController?.dispose();
   if (typeof onboardingController !== 'undefined') onboardingController?.close();

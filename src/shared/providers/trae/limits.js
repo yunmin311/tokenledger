@@ -289,7 +289,7 @@ async function fetchTraeWebCredits(cookie, deps) {
     try {
       const usageNow = (deps.now || Date.now)();
       usage = summarizeTraeUsage(
-        await fetchTraeSessionUsage(post, token, { now: usageNow, days: 8, maxPages: 40 }),
+        await fetchTraeSessionUsage(post, token, { now: usageNow, days: 30, maxPages: 60 }),
         usageNow
       );
     } catch (_) {
@@ -373,14 +373,25 @@ async function fetchTraeLimits(options = {}, deps = {}) {
         }
       })
       : null;
+    const todayKey = localDayKey((deps.now || Date.now)());
+    // The session ledger can lag the running balance by a day or more. When it
+    // has nothing for today, keep today's spend from the polled counter so the
+    // card does not report zero while credits are actively being consumed.
+    const usageHasToday = Boolean(usage && usage.days.some((entry) => entry.day === todayKey));
     // The card can only show one number; the ⓘ carries the rest: this week's
     // daily spend (poll-derived, see spendHistory) above the grant breakdown
     // that explains where the balance came from.
     if (usage && usage.days.length > 0) {
       const rows = [{ full: 'Daily spend', caption: true }];
-      for (const entry of usage.days.slice(0, 7)) {
-        rows.push([entry.day.slice(5), `\u2212${entry.credits.toLocaleString('en-US', { maximumFractionDigits: 2 })}`]);
+      const dayRows = [];
+      if (!usageHasToday && spend && spend.todaySpend > 0) {
+        dayRows.push([todayKey.slice(5), `\u2212${spend.todaySpend.toLocaleString('en-US', { maximumFractionDigits: 2 })}`]);
       }
+      for (const entry of usage.days) {
+        if (dayRows.length >= 7) break;
+        dayRows.push([entry.day.slice(5), `\u2212${entry.credits.toLocaleString('en-US', { maximumFractionDigits: 2 })}`]);
+      }
+      rows.push(...dayRows);
       const grants = Array.isArray(window?.detailEntries) ? window.detailEntries : [];
       if (grants.length > 0) {
         rows.push({ full: 'Grants', caption: true, separated: true });
@@ -428,7 +439,7 @@ async function fetchTraeLimits(options = {}, deps = {}) {
         // The counter itself is the only lifetime figure Trae gives; today's and
         // the rolling windows come from the poll history above.
         allTimeSpend: window.used,
-        ...(usage
+        ...(usageHasToday
           ? { todaySpend: Math.round(usage.todayCredits * 100) / 100, todaySpendExact: true, todayTokens: usage.todayTokens }
           : spend
             ? {
@@ -436,7 +447,9 @@ async function fetchTraeLimits(options = {}, deps = {}) {
               weekSpend: spend.weekSpend,
               monthSpend: spend.monthSpend
             }
-            : {})
+            : usage
+              ? { todaySpend: 0, todaySpendExact: true, todayTokens: 0 }
+              : {})
       },
       region: 'cn'
     });

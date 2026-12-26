@@ -11,15 +11,66 @@
 // cache still holds whatever the last successful sync wrote.
 
 const childProcess = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
 const { abortReason, throwIfAborted } = require('../../abortSignal');
 const { normalizeClientsCsv } = require('../../clientTracking');
 const { lowerSubprocessPriority } = require('../../subprocessPriority');
+const { tokscaleConfigDir } = require('../../tokscaleConfig');
 
 const TRAE_CLIENT = 'trae';
 // A month is what the ledger endpoint pages through comfortably; the card's own
 // daily figures come from the provider, not from this cache.
 const TRAE_SYNC_ARGS = ['trae', 'sync', '--since', '30', '--include-aux'];
 const TRAE_SYNC_TIMEOUT_MS = 90 * 1000;
+const TRAE_SYNC_LOCK_MAX_BYTES = 128;
+const TRAE_SYNC_LOCK_STALE_MS = 5 * 60 * 1000;
+
+function traeSyncLockPath(homeDir, env = process.env, platform = process.platform) {
+  return path.join(tokscaleConfigDir({ env, platform, homeDir }), 'trae-cache', 'sync.lock');
+}
+
+function processIdIsAlive(pid, kill = process.kill.bind(process)) {
+  try {
+    kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM' || error?.code === 'EACCES';
+  }
+}
+
+// tokscale refuses to replace a leftover trae sync.lock after a crashed sync,
+// and every later attempt fails with the same error — silently freezing the
+// Trae cache. Reclaim only the exact legacy lock record (pid + unix seconds),
+// only when its owner is gone and the record has aged past a plausible live
+// sync, and only after rechecking the inode and contents before unlinking.
+function reclaimStaleTraeSyncLock({
+  lockPath,
+  fsApi = fs,
+  pidIsAlive = processIdIsAlive,
+  now = Date.now,
+  staleMs = TRAE_SYNC_LOCK_STALE_MS
+} = {}) {
+  if (!lockPath) return false;
+  try {
+    const firstStat = fsApi.lstatSync(lockPath);
+    if (!firstStat.isFile() || firstStat.isSymbolicLink() || firstStat.size > TRAE_SYNC_LOCK_MAX_BYTES) return false;
+    const record = fsApi.readFileSync(lockPath, 'utf8');
+    const match = record.match(/^(\d+)\s+(\d+)\s*$/);
+    const pid = Number(match?.[1]);
+    const recordedAt = Number(match?.[2]);
+    if (!match || !Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(recordedAt) || recordedAt <= 0) return false;
+    if (now() - recordedAt * 1000 < staleMs) return false;
+    if (pidIsAlive(pid)) return false;
+    const finalStat = fsApi.lstatSync(lockPath);
+    if (firstStat.dev !== finalStat.dev || firstStat.ino !== finalStat.ino) return false;
+    if (fsApi.readFileSync(lockPath, 'utf8') !== record) return false;
+    fsApi.unlinkSync(lockPath);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
 
 function createTraeSelfSync({ selfSyncThrottle, tokscaleCommand }) {
   async function runSync(logger, options = {}) {
@@ -28,6 +79,10 @@ function createTraeSelfSync({ selfSyncThrottle, tokscaleCommand }) {
       return;
     }
     const { bin, prefixArgs, env } = tokscaleCommand();
+    const lockPath = options.syncLockPath || traeSyncLockPath(options.homeDir, env);
+    if (reclaimStaleTraeSyncLock({ lockPath, fsApi: options.fsApi, pidIsAlive: options.pidIsAlive, now: options.now })) {
+      if (typeof logger === 'function') logger('trae sync: reclaimed stale sync.lock');
+    }
     await new Promise((resolve) => {
       let settled = false;
       const finish = (error) => {
@@ -75,4 +130,4 @@ function createTraeSelfSync({ selfSyncThrottle, tokscaleCommand }) {
   return { maybeSyncTrae };
 }
 
-module.exports = { createTraeSelfSync, TRAE_SYNC_ARGS };
+module.exports = { createTraeSelfSync, reclaimStaleTraeSyncLock, traeSyncLockPath, TRAE_SYNC_ARGS };

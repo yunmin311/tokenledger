@@ -206,6 +206,25 @@ test('a supplement never mutates the scan result', (t) => {
   assert.equal(merged.entries[1].client, 'antigravity');
 });
 
+test('sessions already counted by the WSL snapshot are excluded from the Windows export', (t) => {
+  const home = fixture(t, [
+    record({ sessionId: 'session-a' }),
+    record({ sessionId: 'session-b' })
+  ]);
+  const scan = { entries: [{ client: 'codex', model: 'gpt', input: 1 }] };
+  const merged = mergeAntigravityEntries(scan, {
+    ...options, flags: ['--today'], home, excludeSessionIds: new Set(['session-a'])
+  });
+  assert.deepEqual(
+    merged.entries.filter((entry) => entry.client === 'antigravity').map((entry) => entry.sessionId),
+    ['session-b']
+  );
+  assert.deepEqual(
+    antigravityEntries({ ...options, flags: ['--today'], home, excludeSessionIds: ['session-a', 'session-b'] }),
+    []
+  );
+});
+
 test('export model names fold reasoning efforts and new model spellings without a name table', (t) => {
   const home = fixture(t, [
     record({ model: 'Gemini Carbon (High)', sessionId: 'carbon', input: 10 }),

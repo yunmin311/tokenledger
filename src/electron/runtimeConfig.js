@@ -143,6 +143,7 @@ function usageConfigFromSettings(settings = {}, context = {}) {
     wslBackgroundRefresh: context.wslBackgroundRefresh === true,
     nativeRangesEnabled: context.nativeRangesEnabled === true,
     dailySessionSyncEnabled: context.dailySessionSyncEnabled === true,
+    traeTokenBridgeEnabled: context.traeTokenBridgeEnabled === true,
     ...(Number.isInteger(context.weekStartsOn) ? { weekStartsOn: context.weekStartsOn } : {}),
     onError: context.onError,
     logger: context.logger

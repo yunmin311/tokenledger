@@ -71,7 +71,8 @@ const {
 } = require('./usage/scanWindows');
 const { localDayKey, parseGraphResult, normalizeHistory, mergeHistories, mergeDailyMaps } = require('./history');
 const {
-  graphFromDailyHistoryArchive, readDailyHistoryArchive, retainDailyHistory, retainLiveDailyHistory
+  graphFromDailyHistoryArchive, readDailyHistoryArchive, reconcileTraeDailyHistory,
+  retainDailyHistory, retainLiveDailyHistory
 } = require('./dailyHistoryArchive');
 const { liveScanEnvironment, spawnTokscaleJson, spawnTokscaleHelp, TOKSCALE_CAPABILITY_PROBE_TIMEOUT_MS } = require('./tokscaleProcess');
 const { ampCliAvailable, syncAmp } = require('./providers/amp/selfSync');
@@ -474,6 +475,7 @@ function runTokscale({
   onTerminationUnconfirmed,
   customScanPaths,
   antigravityAcpPaths,
+  antigravityExcludeSessionIds = null,
   homeDir,
   offlinePricing = false,
   workspaces = true,
@@ -544,7 +546,8 @@ function runTokscale({
       clients: clientFilter,
       home: homeDir,
       now: Date.now(),
-      projectIdentity
+      projectIdentity,
+      excludeSessionIds: antigravityExcludeSessionIds
     }),
     { home: homeDir }
   );
@@ -1142,7 +1145,7 @@ async function collectHistoryOnce(options) {
     try {
       const reconcileQoderHistory = !failureCode && (options.qoderHistoryChanged
         || (clients.split(',').includes('qoder') && qoderMigrationWatchSources(options).some(({ file }) => fs.existsSync(file))));
-      const retainedGraph = retainDailyHistory(rawGraphs, {
+      let retainedGraph = retainDailyHistory(rawGraphs, {
         ...(options.dailyHistoryArchiveOptions || {}),
         liveDays: options.dailyHistoryLiveDays,
         timeZone: options.timeZone,
@@ -1154,6 +1157,16 @@ async function collectHistoryOnce(options) {
         onQoderLiveDays: options.onQoderLiveDays,
         writeEnabled: options.dailyHistoryArchiveWriteEnabled
       });
+      if (options.traeTokenBridgeEnabled === true && clients.split(',').includes('trae')) {
+        retainedGraph = reconcileTraeDailyHistory(rawGraphs, {
+          ...(options.dailyHistoryArchiveOptions || {}),
+          timeZone: options.timeZone,
+          todayKey,
+          livePeriod: options.liveTodayPeriod || null,
+          reconcilePast: !baseline && !failureCode,
+          writeEnabled: options.dailyHistoryArchiveWriteEnabled
+        });
+      }
       const parsed = parseGraphResult(scopeGraph(retainedGraph));
       const history = normalizeHistory(parsed, { capDays, todayKey });
       if (failureCode) history.summary.activeDaysComplete = false;
@@ -1265,17 +1278,40 @@ async function collectUsageOnce(options) {
     cursorReports.set(combined, cursorReport);
     return combined;
   };
+  // Antigravity session ids already counted by the WSL snapshot merged into
+  // this tick. Only that snapshot is consulted: it is the exact bundle the
+  // host scan's local usage.jsonl supplement would otherwise duplicate.
+  const wslAntigravitySessions = (period) => {
+    if (options.wslScanEnabled !== true || !options.wslAnchor) return null;
+    const sessions = options.wslAnchor?.[period]?.sessions;
+    if (!sessions) return null;
+    const ids = new Set();
+    for (const session of Object.values(sessions)) {
+      if (session?.client === 'antigravity' && typeof session.sessionId === 'string' && session.sessionId) {
+        ids.add(session.sessionId);
+      }
+    }
+    return ids.size > 0 ? ids : null;
+  };
   const runTokscaleFn = async (input) => {
     const includesCursor = cursorSnapshot && !input.flags.includes('--home')
       && normalizeClientsCsv(input.clients).split(',').includes('cursor');
     const scanInput = includesCursor ? { ...input, clients: withoutCursor(input.clients) }
       : cursorSnapshot && input.flags.includes('--home') ? { ...input, offline: true } : input;
     const scanAcpPaths = input.flags.includes('--home') ? [] : antigravityAcpPaths;
+    const period = input.flags.includes('--today') ? 'today' : input.flags.includes('--month') ? 'month' : 'allTime';
+    // The Windows usage.jsonl export can mirror Antigravity sessions that the
+    // WSL snapshot already counts (for example a /mnt project). Exclude those
+    // session ids so the host supplement cannot double-count the WSL bundle
+    // that this tick merges back in.
+    const excludeSessionIds = input.flags.includes('--home') ? null : wslAntigravitySessions(period);
     const json = scanInput.clients
-      ? await runTokscaleScan({ ...scanInput, antigravityAcpPaths: scanAcpPaths, timeZone: periodWindows.timeZone })
+      ? await runTokscaleScan({
+        ...scanInput, antigravityAcpPaths: scanAcpPaths, timeZone: periodWindows.timeZone,
+        ...(excludeSessionIds ? { antigravityExcludeSessionIds: excludeSessionIds } : {})
+      })
       : { entries: [] };
     assertCollectionCalendar();
-    const period = input.flags.includes('--today') ? 'today' : input.flags.includes('--month') ? 'month' : 'allTime';
     return finishScanJson(json, period, includesCursor);
   };
   // WSL --home scans write \\wsl$ paths into tokscale's source cache. Keep that
@@ -1392,7 +1428,7 @@ async function collectUsageOnce(options) {
   let todayPartitions = null;
   let scannedAntigravityToday;
   const anchor = options.todayOnlyAnchor;
-  const anchorUsed = Boolean(
+  let anchorUsed = Boolean(
     anchor
     && anchor.dateKey === localTodayKey(collectedAt)
     && (!anchor.calendarKey || anchor.calendarKey === calendarKey)
@@ -1457,6 +1493,23 @@ async function collectUsageOnce(options) {
       signal: options.signal,
       timeoutMs: options.selfSyncTimeoutMs
     });
+    // Re-apply canonical Trae bridge/backfill tokens immediately after any
+    // ledger sync rewrote zero-token cache files, before any tokscale scan runs.
+    // If historical days moved, bypass the anchored delta so today/month/allTime
+    // are rebuilt from the same cache in this tick.
+    if (trackedClientSet.has('trae') && options.traeTokenBridgeEnabled === true) {
+      try {
+        const { syncTraeTokenCache } = require('./providers/trae/tokenCache');
+        const cacheSync = syncTraeTokenCache({
+          env: options.env, homeDir: options.homeDir,
+          ...(options.traeAgentDataDir ? { dataDir: options.traeAgentDataDir } : {}),
+          now: collectedAt
+        });
+        if (cacheSync.changedPastUsage) anchorUsed = false;
+      } catch (error) {
+        if (typeof options.logger === 'function') options.logger(`trae token cache sync failed: ${error.message}`);
+      }
+    }
     throwIfAborted(options.signal);
     throwIfAborted(options.signal);
     let antigravityScanned = !anchorUsed;
@@ -1802,6 +1855,7 @@ async function collectUsageOnce(options) {
         timeZone: periodWindows.timeZone,
         todayKey: periodWindows.today.key,
         pricingRevision: options.pricingRevision,
+        authoritativeLiveClients: options.traeTokenBridgeEnabled === true && trackedClientSet.has('trae') ? ['trae'] : undefined,
         writeEnabled: options.dailyHistoryArchiveWriteEnabled
       });
       dailyHistoryLiveDays = (retainedLive.calendars?.[periodWindows.timeZone] || retainedLive).liveDays || {};
@@ -2018,6 +2072,8 @@ async function collectUsageOnce(options) {
       dailyHistoryArchiveWriteEnabled: options.dailyHistoryArchiveWriteEnabled,
       dailyHistoryArchiveOptions: options.dailyHistoryArchiveOptions,
       dailyHistoryLiveDays,
+      liveTodayPeriod: today,
+      traeTokenBridgeEnabled: options.traeTokenBridgeEnabled === true,
       homeDir: options.homeDir,
       env: options.env || options.sessionMetadataDeps?.env,
       platform: options.platform,
@@ -2837,6 +2893,16 @@ function startCollector(options) {
     if (options.anchorPersistenceEnabled === false) return;
     try {
       const saved = readJson(anchorPath, null);
+      // The WSL snapshot carries its own local-day marker (wslAnchorDateKey) and
+      // merges independently of the host anchor, so restore it even when the
+      // host anchor is untrusted. Otherwise the full scan that follows persists
+      // `wslBundle: null` and the next restart drops the WSL contribution until
+      // the background walk finishes.
+      if (options.wslScanEnabled === true && saved?.wslBundle) {
+        wslAnchor = saved.wslBundle;
+        wslStatusAnchor = saved.wslStatus || null;
+        wslAnchorDateKey = saved.dateKey || null;
+      }
       const trust = collectorAnchorTrust(saved, {
         clients,
         allTimeSince,
@@ -2869,15 +2935,9 @@ function startCollector(options) {
           // could be stale for clients that changed while the app was down.
           todayPartitions: null
         };
-        // Don't restore a persisted WSL snapshot when WSL scanning is now off —
-        // the configFingerprint intentionally ignores the toggle (host periods
-        // stay valid), so without this gate a warm-scan preview would briefly
-        // re-merge the old WSL totals before the first full tick clears them.
-        wslAnchor = options.wslScanEnabled === true ? (saved.wslBundle || null) : null;
-        wslStatusAnchor = options.wslScanEnabled === true ? (saved.wslStatus || null) : null;
         // The bundle was captured with the anchor below, so it describes that
-        // local day unless a background scan has since replaced it.
-        wslAnchorDateKey = wslAnchor ? saved.dateKey || null : null;
+        // local day unless a background scan has since replaced it. The restore
+        // above already ran even when this host anchor was untrusted.
         // A saved legacy range has no extra day for daily publication. Keep the
         // anchor for previews and let the first interval tick rebuild it.
         const needsDailyRescan = options.dailySessionSyncEnabled === true
@@ -3505,6 +3565,7 @@ function startCollector(options) {
             // only full/history ticks write it. This avoids a disk write for
             // every few-second watch event without dropping the value before
             // the next tick or local-day rollover.
+            authoritativeLiveClients: options.traeTokenBridgeEnabled === true && trackedClients.has('trae') ? ['trae'] : undefined,
             writeEnabled: !anchored || includeHistory || refreshTodayHistory
               || anchor?.dateKey !== visibleDateKey
               ? options.dailyHistoryArchiveWriteEnabled

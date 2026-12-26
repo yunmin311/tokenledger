@@ -371,6 +371,17 @@ function updateSessionUsageArchive(existingArchive, deviceRecord, capturedAt = n
       ? (rawPeriod && typeof rawPeriod === 'object' ? rawPeriod : { sessions: {} })
       : periodFor(deviceRecord, periodName);
     const observations = Object.values(period.sessions || {});
+    // TokenLedger migration: prototype Trae bridge rows used session ids of the
+    // form agent-<chatSessionId>-<day>. Canonical rows now use the ledger user
+    // message id, so retire stale prototype rows to explicit zeros (which never
+    // replay and persist through the store's normal changedKeys upsert).
+    for (const [key, entry] of Object.entries(archive.sessions)) {
+      if (!key.startsWith('trae:agent-') || period.sessions?.[key]) continue;
+      const zeroSession = normalizedSessionFrom({
+        client: 'trae', sessionId: String(entry.sessionId || key.slice(6)), totalTokens: 0, costUsd: 0
+      }, key);
+      if (zeroSession) observations.push(zeroSession);
+    }
     if (liveKeys && periodName !== 'allTime') {
       for (const [key, entry] of Object.entries(archive.sessions)) {
         const identity = sessionKey(entry.client, entry.sessionId);

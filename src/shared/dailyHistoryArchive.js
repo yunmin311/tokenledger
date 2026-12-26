@@ -817,7 +817,23 @@ function captureLiveDailyHistory(existingArchive, period, options = {}) {
     }
   }
   const previous = archive.liveDays?.[date];
-  const selected = captureLiveDay(previous, period, options);
+  let selected = captureLiveDay(previous, period, options);
+  const authoritativeClients = Array.isArray(options.authoritativeLiveClients)
+    ? options.authoritativeLiveClients.filter((client) => typeof client === 'string' && client)
+    : [];
+  if (authoritativeClients.length > 0 && DAY_KEY_RE.test(date)) {
+    const incoming = periodLiveDay(period, date);
+    const keep = new Set(authoritativeClients);
+    const nonAuthoritative = Object.values(selected?.observations || {})
+      .filter((observation) => !keep.has(observation.client));
+    const authoritative = Object.values(incoming?.observations || {})
+      .filter((observation) => keep.has(observation.client));
+    const combined = [...nonAuthoritative, ...authoritative];
+    const merged = combined.length > 0
+      ? normalizeDay({ date, activeTimeMs: num(selected?.activeTimeMs), observations: combined }, date)
+      : null;
+    selected = merged;
+  }
   if (selected && selected !== previous) {
     archive.liveDays = { ...(archive.liveDays || {}), [date]: selected };
   }
@@ -1066,6 +1082,14 @@ function retainLiveDailyHistory(period, options = {}) {
     const liveDays = captureLiveDays(knownLiveDays, period, options);
     // Write-disabled callers must read only liveDays from this result; it is
     // not a complete archive. The next writing tick rebases on the stored one.
+    if (Array.isArray(options.authoritativeLiveClients) && options.authoritativeLiveClients.length > 0) {
+      const base = { liveDays };
+      const updated = captureLiveDailyHistory(base, period, options);
+      const scoped = options.timeZone ? { liveDays: updated.liveDays || {} } : updated;
+      return options.timeZone
+        ? { calendars: { [options.timeZone]: { liveDays: scoped.liveDays } } }
+        : updated;
+    }
     return options.timeZone
       ? { calendars: { [options.timeZone]: { liveDays } } }
       : { liveDays };
@@ -1087,6 +1111,127 @@ function retainLiveDailyHistory(period, options = {}) {
   return next;
 }
 
+// TokenLedger Trae bridge alignment: tokscale's Trae rows are locally owned and
+// mirrored in usage-agent.json, so a successful graph (plus live Today) is the
+// complete per-day Trae answer. Unlike generic max-win retention — which keeps
+// stale Trae omissions on higher-total live days and blocks calendar cutover
+// backfills — this replaces only client='trae' observations inside existing day
+// shells and leaves every other client's observations and calendar selection
+// untouched. Both the active calendar scope and the legacy top-level sections
+// (and daily-history-archive.json on disk) receive the same Trae observations so
+// every graphFromDailyHistoryArchive branch reconstructs identical values.
+function reconcileTraeDailyHistory(graphs, options = {}) {
+  const timeZone = options.timeZone;
+  const todayKey = String(options.todayKey || '').slice(0, 10);
+  const hasTodayKey = DAY_KEY_RE.test(todayKey);
+  const reconcilePast = options.reconcilePast === true;
+  const traeByDate = new Map();
+
+  for (const [date, day] of observationsFromGraphs(graphs, {})) {
+    if (hasTodayKey && date > todayKey) continue;
+    const trae = Object.values(day.observations).filter((observation) => observation.client === 'trae');
+    if (trae.length > 0) traeByDate.set(date, trae);
+  }
+  if (options.livePeriod && hasTodayKey) {
+    const liveDay = periodLiveDay(options.livePeriod, todayKey);
+    if (liveDay) {
+      traeByDate.set(todayKey, Object.values(liveDay.observations).filter((observation) => observation.client === 'trae'));
+    }
+  }
+
+  function replaceTraeInDay(dayValue, traeList, date) {
+    const nonTrae = Object.values(dayValue?.observations || {}).filter((observation) => observation?.client !== 'trae');
+    const combined = [...nonTrae, ...traeList];
+    if (combined.length === 0 && num(dayValue?.activeTimeMs) <= 0) return null;
+    return normalizeDay({
+      date,
+      activeTimeMs: num(dayValue?.activeTimeMs),
+      ...(dayValue?.clientIdentityGeneration !== undefined
+        ? { clientIdentityGeneration: dayValue.clientIdentityGeneration } : {}),
+      observations: combined
+    }, date);
+  }
+
+  function applyScope(scope) {
+    const days = { ...(scope.days || {}) };
+    const liveDays = { ...(scope.liveDays || {}) };
+    const targets = new Set(traeByDate.keys());
+    if (reconcilePast && graphsArray(graphs).length > 0) {
+      for (const date of new Set([...Object.keys(days), ...Object.keys(liveDays)])) {
+        if (!hasTodayKey || date < todayKey) targets.add(date);
+      }
+    }
+    for (const date of targets) {
+      if (hasTodayKey && date > todayKey) continue;
+      const traeList = traeByDate.get(date) || [];
+      const nextDay = replaceTraeInDay(days[date], traeList, date);
+      if (nextDay) days[date] = nextDay;
+      else delete days[date];
+      if (date === todayKey || Object.prototype.hasOwnProperty.call(liveDays, date)) {
+        const nextLive = replaceTraeInDay(liveDays[date], traeList, date);
+        if (nextLive) liveDays[date] = nextLive;
+        else delete liveDays[date];
+      }
+    }
+    return normalizeDayContainer(scope, days, liveDays);
+  }
+
+  function normalizeDayContainer(scope, days, liveDays) {
+    return normalizeDailyHistoryArchive({
+      ...scope,
+      days,
+      ...(Object.keys(liveDays).length > 0 ? { liveDays } : { liveDays: undefined })
+    }, { includeCalendars: Boolean(scope.calendars), todayKey });
+  }
+
+  function capture(archive) {
+    let next = applyScope(archive);
+    if (timeZone) {
+      const scope = next.calendars?.[timeZone] || { days: {}, liveDays: {}, since: todayKey };
+      next = normalizeDailyHistoryArchive({
+        ...next,
+        calendars: {
+          ...(next.calendars || {}),
+          [timeZone]: { ...applyScope(scope), since: scope.since || todayKey }
+        }
+      }, { todayKey });
+    }
+    return next;
+  }
+
+  const previous = readDailyHistoryArchive(options);
+  let next = capture(previous);
+  if (archiveWriteEnabled(options) && !isDeepStrictEqual(previous, next)) {
+    const latest = readDailyHistoryArchive(options);
+    next = capture(latest);
+    if (archiveWriteEnabled(options) && !isDeepStrictEqual(latest, next)) {
+      writeDailyHistoryArchive(next, options);
+    }
+  }
+
+  if (options.writeLegacyFile !== false && typeof options.readJson !== 'function') {
+    const legacyOptions = { ...options, timeZone: undefined };
+    const legacyPath = dailyHistoryArchivePath(legacyOptions);
+    let rawLegacy;
+    try {
+      const text = fs.readFileSync(legacyPath, 'utf8');
+      rawLegacy = normalizeDailyHistoryArchive(JSON.parse(text));
+    } catch (_) {
+      rawLegacy = normalizeDailyHistoryArchive({ days: {} });
+    }
+    const legacyNext = applyScope(rawLegacy);
+    if (!isDeepStrictEqual(rawLegacy, legacyNext)) {
+      writeDailyHistoryArchive(legacyNext, legacyOptions);
+    }
+  }
+
+  return graphFromDailyHistoryArchive(graphsArray(graphs), next, {
+    timeZone,
+    todayKey,
+    reprice: options.reprice === true
+  });
+}
+
 module.exports = {
   captureDailyHistoryArchive,
   clearDailyHistoryArchive,
@@ -1096,6 +1241,7 @@ module.exports = {
   normalizeDailyHistoryArchive,
   observationKey,
   readDailyHistoryArchive,
+  reconcileTraeDailyHistory,
   retainDailyHistory,
   retainLiveDailyHistory,
   shouldReplaceObservation,
